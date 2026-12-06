@@ -17,6 +17,8 @@ modules:
       - install -Dm755 air_mouse.py /app/bin/air_mouse.py
       - printf '#!/bin/sh\nexec python3 /app/bin/air_mouse.py "$@"\n' > air-mouse-bin
       - install -Dm755 air-mouse-bin /app/bin/air-mouse
+      - install -Dm644 air_mouse/air_mouse.ino /app/share/air-mouse/air_mouse/air_mouse.ino
+      - install -Dm644 air_mouse/secrets.example.h /app/share/air-mouse/air_mouse/secrets.example.h
       - install -Dm644 flatpak/dev.dhyandev.AirMouse.desktop /app/share/applications/dev.dhyandev.AirMouse.desktop
       - install -Dm644 flatpak/dev.dhyandev.AirMouse.metainfo.xml /app/share/metainfo/dev.dhyandev.AirMouse.metainfo.xml
       - install -Dm644 flatpak/dev.dhyandev.AirMouse.svg /app/share/icons/hicolor/scalable/apps/dev.dhyandev.AirMouse.svg

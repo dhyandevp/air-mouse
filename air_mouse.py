@@ -6,8 +6,10 @@ import json
 import math
 import os
 import select
+import shutil
 import socket
 import struct
+import subprocess
 import termios
 import threading
 import time
@@ -197,6 +199,7 @@ def default_config() -> dict:
         "speed": DEFAULT_SPEED,
         "smoothing": DEFAULT_SMOOTHING,
         "mode": "wifi",
+        "setup_done": False,
         "x_axis": 0,
         "x_sign": 1,
         "y_axis": 1,
@@ -215,6 +218,8 @@ def load_config() -> dict:
                     config[key] = float(data[key])
             if data.get("mode") in ("wifi", "usb"):
                 config["mode"] = data["mode"]
+            if isinstance(data.get("setup_done"), bool):
+                config["setup_done"] = data["setup_done"]
             for key in ("x_axis", "y_axis"):
                 if key in data and data[key] in (0, 1):
                     config[key] = int(data[key])
@@ -736,13 +741,33 @@ def detect_local_ip() -> str:
         s.close()
 
 
-class WifiSetupWindow(Adw.Window):
-    """Setup wizard to generate/copy/save air_mouse/secrets.h for ESP8266 Wi-Fi."""
+def find_arduino_cli() -> str | None:
+    cli = shutil.which("arduino-cli")
+    if cli:
+        return cli
+    local_cli = Path.home() / ".local" / "bin" / "arduino-cli"
+    return str(local_cli) if local_cli.is_file() else None
 
-    def __init__(self, parent: Adw.ApplicationWindow) -> None:
+
+def find_firmware_dir() -> Path | None:
+    candidates = [
+        Path(__file__).resolve().parent / "air_mouse",
+        Path("/app/share/air-mouse/air_mouse"),
+    ]
+    for c in candidates:
+        if (c / "air_mouse.ino").is_file():
+            return c
+    return None
+
+
+class WifiSetupWindow(Adw.Window):
+    """Setup wizard to write secrets.h and flash ESP8266 Wi-Fi configuration."""
+
+    def __init__(self, parent: Adw.ApplicationWindow, on_complete=None) -> None:
         super().__init__(transient_for=parent, modal=True, title="Wi-Fi Setup Wizard")
-        self.set_default_size(440, 490)
+        self.set_default_size(450, 560)
         self.set_resizable(False)
+        self.on_complete = on_complete
 
         pc_ip = detect_local_ip()
         parts = pc_ip.split(".")
@@ -757,9 +782,18 @@ class WifiSetupWindow(Adw.Window):
         content.set_margin_start(16)
         content.set_margin_end(16)
 
+        port = find_serial_port()
+        prompt_text = (
+            f"ESP8266 / NodeMCU detected on {port}. Ready to flash Wi-Fi settings."
+            if port
+            else "Please connect your ESP8266 or NodeMCU via USB to flash Wi-Fi settings."
+        )
+        self.connect_banner = Gtk.Label(label=prompt_text, wrap=True)
+        content.append(self.connect_banner)
+
         group = Adw.PreferencesGroup(
             title="ESP8266 Wi-Fi Configuration",
-            description="Enter your 2.4 GHz Wi-Fi details to generate secrets.h",
+            description="Enter your 2.4 GHz Wi-Fi details to write and flash secrets.h",
         )
 
         self.ssid_row = Adw.EntryRow(title="Wi-Fi SSID (2.4 GHz)")
@@ -782,17 +816,21 @@ class WifiSetupWindow(Adw.Window):
         content.append(group)
 
         self.status_label = Gtk.Label(
-            label="Copy or save as air_mouse/secrets.h, then flash your ESP8266.",
+            label="Click 'Write & Flash ESP8266' to program your device.",
             wrap=True,
         )
         self.status_label.add_css_class("dim-label")
         content.append(self.status_label)
 
+        self.flash_btn = Gtk.Button(label="Write & Flash ESP8266")
+        self.flash_btn.add_css_class("suggested-action")
+        self.flash_btn.connect("clicked", self._on_flash_clicked)
+        content.append(self.flash_btn)
+
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         btn_box.set_homogeneous(True)
 
         copy_btn = Gtk.Button(label="Copy secrets.h")
-        copy_btn.add_css_class("suggested-action")
         copy_btn.connect("clicked", self._on_copy_clicked)
 
         save_btn = Gtk.Button(label="Save secrets.h")
@@ -804,6 +842,67 @@ class WifiSetupWindow(Adw.Window):
 
         toolbar_view.set_content(content)
         self.set_content(toolbar_view)
+
+    def _on_flash_clicked(self, _btn: Gtk.Button) -> None:
+        port = find_serial_port()
+        if not port:
+            self.connect_banner.set_text("Please connect it to the ESP8266 or NodeMCU via USB!")
+            self.status_label.set_text("No /dev/ttyUSB* or /dev/ttyACM* port found.")
+            return
+
+        fw_dir = find_firmware_dir()
+        cli = find_arduino_cli()
+        if not fw_dir or not cli:
+            self.status_label.set_text(
+                "arduino-cli or firmware folder not available here — use Copy/Save secrets.h and flash manually."
+            )
+            return
+
+        self.flash_btn.set_sensitive(False)
+        self.status_label.set_text(f"Writing secrets.h & compiling for {port}...")
+        header_txt = self._build_header_text()
+        threading.Thread(
+            target=self._flash_worker,
+            args=(cli, fw_dir, port, header_txt),
+            daemon=True,
+        ).start()
+
+    def _flash_worker(self, cli: str, fw_dir: Path, port: str, header_txt: str) -> None:
+        try:
+            (fw_dir / "secrets.h").write_text(header_txt, encoding="utf-8")
+            GLib.idle_add(self.status_label.set_text, "Compiling ESP8266 firmware...")
+            res_comp = subprocess.run(
+                [cli, "compile", "--fqbn", "esp8266:esp8266:nodemcuv2", str(fw_dir)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res_comp.returncode != 0:
+                GLib.idle_add(self._on_flash_done, False, f"Compile failed: {res_comp.stderr[-200:]}")
+                return
+
+            GLib.idle_add(self.status_label.set_text, f"Flashing ESP8266 on {port}...")
+            res_up = subprocess.run(
+                [cli, "upload", "-p", port, "--fqbn", "esp8266:esp8266:nodemcuv2", str(fw_dir)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            if res_up.returncode != 0:
+                GLib.idle_add(self._on_flash_done, False, f"Upload failed: {res_up.stderr[-200:]}")
+                return
+
+            GLib.idle_add(self._on_flash_done, True, "Flashed successfully! Wi-Fi is ready.")
+        except Exception as exc:
+            GLib.idle_add(self._on_flash_done, False, f"Flash error: {exc}")
+
+    def _on_flash_done(self, ok: bool, msg: str) -> bool:
+        self.flash_btn.set_sensitive(True)
+        self.status_label.set_text(msg)
+        if ok and self.on_complete is not None:
+            self.on_complete()
+            GLib.timeout_add(900, lambda: (self.close(), False)[1])
+        return False
 
     def _build_header_text(self) -> str:
         ssid = self.ssid_row.get_text().strip() or "YOUR_WIFI_SSID"
@@ -1034,7 +1133,57 @@ class AirMouseWindow(Adw.ApplicationWindow):
         startup_group.add(autostart_row)
         content.append(startup_group)
 
-        toolbar_view.set_content(content)
+        self.root_stack = Gtk.Stack()
+        self.root_stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+
+        # --- Page 1: First-Run Setup Screen ---
+        setup_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        setup_box.set_margin_top(28)
+        setup_box.set_margin_bottom(24)
+        setup_box.set_margin_start(24)
+        setup_box.set_margin_end(24)
+        setup_box.set_valign(Gtk.Align.CENTER)
+
+        welcome_title = Gtk.Label(label="Welcome to Air Mouse")
+        welcome_title.add_css_class("title-1")
+        setup_box.append(welcome_title)
+
+        welcome_sub = Gtk.Label(
+            label="Choose how you want to connect your ESP8266 / NodeMCU:",
+            wrap=True,
+            justify=Gtk.Justification.CENTER,
+        )
+        welcome_sub.add_css_class("dim-label")
+        setup_box.append(welcome_sub)
+
+        wifi_setup_btn = Gtk.Button(label="Connect via Wi-Fi (Write & Flash ESP8266)")
+        wifi_setup_btn.add_css_class("suggested-action")
+        wifi_setup_btn.set_margin_top(8)
+        wifi_setup_btn.connect("clicked", self._on_first_run_wifi)
+        setup_box.append(wifi_setup_btn)
+
+        usb_setup_btn = Gtk.Button(label="Connect via USB Cable (Plug & Play)")
+        usb_setup_btn.connect("clicked", self._on_first_run_usb)
+        setup_box.append(usb_setup_btn)
+
+        self.setup_status_label = Gtk.Label(label="", wrap=True, justify=Gtk.Justification.CENTER)
+        self.setup_status_label.add_css_class("dim-label")
+        setup_box.append(self.setup_status_label)
+
+        skip_btn = Gtk.Button(label="Skip Setup")
+        skip_btn.add_css_class("flat")
+        skip_btn.connect("clicked", lambda _b: self._finish_first_run(self.config["mode"]))
+        setup_box.append(skip_btn)
+
+        self.root_stack.add_named(setup_box, "setup")
+        self.root_stack.add_named(content, "main")
+
+        if self.config.get("setup_done", False):
+            self.root_stack.set_visible_child_name("main")
+        else:
+            self.root_stack.set_visible_child_name("setup")
+
+        toolbar_view.set_content(self.root_stack)
         self.set_content(toolbar_view)
 
     def _format_cal_subtitle(self) -> str:
@@ -1066,8 +1215,30 @@ class AirMouseWindow(Adw.ApplicationWindow):
         if was_running:
             self._start_receiver()
 
+    def _finish_first_run(self, mode: str) -> None:
+        with self.lock:
+            self.config["mode"] = mode
+            self.config["setup_done"] = True
+            save_config(self.config)
+        self.mode_row.set_selected(1 if mode == "usb" else 0)
+        self.status_row.set_subtitle(self._ready_subtitle())
+        self.root_stack.set_visible_child_name("main")
+
+    def _on_first_run_usb(self, _btn: Gtk.Button) -> None:
+        port = find_serial_port()
+        if port:
+            self._finish_first_run("usb")
+        else:
+            self.setup_status_label.set_text(
+                "Please connect your ESP8266 / NodeMCU via USB, then click USB again."
+            )
+
+    def _on_first_run_wifi(self, _btn: Gtk.Button) -> None:
+        self.setup_status_label.set_text("Please connect it to the ESP8266 or NodeMCU via USB to flash.")
+        WifiSetupWindow(self, on_complete=lambda: self._finish_first_run("wifi")).present()
+
     def _on_wifi_wizard_clicked(self, _btn: Gtk.Button) -> None:
-        WifiSetupWindow(self).present()
+        WifiSetupWindow(self, on_complete=lambda: self._finish_first_run("wifi")).present()
 
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
         self._start_receiver()
