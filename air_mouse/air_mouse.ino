@@ -1,3 +1,4 @@
+#include <ArduinoOTA.h>
 #include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <WiFiUdp.h>
@@ -306,6 +307,8 @@ void setup() {
 
   loadWifiConfig();
   connectWifi();
+  ArduinoOTA.setHostname("air-mouse");
+  ArduinoOTA.begin();
 }
 
 void loop() {
@@ -340,6 +343,7 @@ void loop() {
   // over Wi-Fi UDP (plus instant flush on button edges) to avoid AP/LWIP TX queue lag.
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
     if (!wifiAnnounced) {
       wifiAnnounced = true;
       WiFi.setSleepMode(WIFI_NONE_SLEEP);
