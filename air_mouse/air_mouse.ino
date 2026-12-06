@@ -18,11 +18,6 @@ struct WifiConfig {
 
 WifiConfig wifiCfg;
 bool wifiAnnounced = false;
-int udpDxAccum = 0;
-int udpDyAccum = 0;
-int udpPrevLeft = 0;
-int udpPrevRight = 0;
-unsigned long lastUdpSendMs = 0;
 
 // --- Hardware & Tuning ---
 
@@ -339,8 +334,8 @@ void loop() {
   char packet[32];
   snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
 
-  // Dual-mode output: stream 125 Hz over USB Serial, and 62.5 Hz (16ms) coalesced frames
-  // over Wi-Fi UDP (plus instant flush on button edges) to avoid AP/LWIP TX queue lag.
+  // Dual-mode output: send the exact same 100 Hz packet over both USB Serial and Wi-Fi UDP
+  // so calibration, deadzone, and cursor speed are 100% identical in both modes.
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
     ArduinoOTA.handle();
@@ -350,27 +345,12 @@ void loop() {
       Serial.print("WIFI_CONNECTED_IP:");
       Serial.println(WiFi.localIP());
     }
-    udpDxAccum += dx;
-    udpDyAccum += dy;
-    unsigned long nowMs = millis();
-    bool btnEdge = (leftBtn != udpPrevLeft || rightBtn != udpPrevRight);
-    if (btnEdge || (nowMs - lastUdpSendMs) >= 16) {
-      char udpPacket[32];
-      snprintf(udpPacket, sizeof(udpPacket), "%d,%d,%d,%d", udpDxAccum, udpDyAccum, leftBtn, rightBtn);
-      udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
-      udp.write(udpPacket);
-      udp.endPacket();
-      udpDxAccum = 0;
-      udpDyAccum = 0;
-      udpPrevLeft = leftBtn;
-      udpPrevRight = rightBtn;
-      lastUdpSendMs = nowMs;
-    }
+    udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
+    udp.write(packet);
+    udp.endPacket();
   } else {
     wifiAnnounced = false;
-    udpDxAccum = 0;
-    udpDyAccum = 0;
   }
 
-  delay(8); // ~125 Hz update rate for lower click & cursor latency
+  delay(10); // 100 Hz identical rate for USB Serial and Wi-Fi UDP
 }
