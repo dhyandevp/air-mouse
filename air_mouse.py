@@ -300,6 +300,25 @@ class OneEuroFilter:
         return x_filtered
 
 
+def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float, float]:
+    """Compute outlier-resistant trimmed mean offsets and tremor deadzone."""
+    xs = sorted(x for x, _ in samples)
+    ys = sorted(y for _, y in samples)
+    trim = len(samples) // 10
+    if trim > 0 and len(samples) > 2 * trim:
+        xs = xs[trim:-trim]
+        ys = ys[trim:-trim]
+
+    ox = sum(xs) / len(xs)
+    oy = sum(ys) / len(ys)
+    mdx = sum(abs(x - ox) for x in xs) / len(xs)
+    mdy = sum(abs(y - oy) for y in ys) / len(ys)
+    sx = math.sqrt(sum((x - ox) ** 2 for x in xs) / len(xs))
+    sy = math.sqrt(sum((y - oy) ** 2 for y in ys) / len(ys))
+    deadzone = max(0.8, min(2.5, round(max(mdx + sx, mdy + sy), 2)))
+    return round(ox, 3), round(oy, 3), deadzone
+
+
 def compute_calibration(stage_samples: dict[str, list[tuple[int, int]]]) -> dict | None:
     still = stage_samples.get("still", [])
     if not still:
@@ -478,13 +497,10 @@ class BalloonCalibrationWindow(Adw.Window):
 
             # Auto-lock horizontal axis on first strong movement during LEFT/RIGHT
             if self.stage in ("left", "right") and self.x_axis is None:
-                if abs(self.raw_travel_dx) > 12.0 or abs(self.raw_travel_dy) > 12.0:
-                    other = (1 - self.y_axis) if self.y_axis is not None else 0
-                    vals = (self.raw_travel_dx, self.raw_travel_dy)
-                    if abs(vals[other]) > 8.0 or abs(vals[other]) >= abs(vals[1 - other]) * 0.5:
-                        self.x_axis = other
-                    else:
-                        self.x_axis = 0 if abs(self.raw_travel_dx) >= abs(self.raw_travel_dy) else 1
+                other = (1 - self.y_axis) if self.y_axis is not None else 0
+                vals = (self.raw_travel_dx, self.raw_travel_dy)
+                if abs(vals[other]) > 8.0:
+                    self.x_axis = other
                     net = vals[self.x_axis]
                     # For LEFT, screen X must be negative; for RIGHT, positive
                     self.x_sign = (-1 if net >= 0 else 1) if self.stage == "left" else (1 if net >= 0 else -1)
@@ -573,13 +589,7 @@ class BalloonCalibrationWindow(Adw.Window):
                 rem = max(0.0, self.still_duration - elapsed)
                 if elapsed >= self.still_duration:
                     if self.still_samples:
-                        self.offset_x = sum(x for x, _ in self.still_samples) / len(self.still_samples)
-                        self.offset_y = sum(y for _, y in self.still_samples) / len(self.still_samples)
-                        mdx = sum(abs(x - self.offset_x) for x, _ in self.still_samples) / len(self.still_samples)
-                        mdy = sum(abs(y - self.offset_y) for _, y in self.still_samples) / len(self.still_samples)
-                        sx = math.sqrt(sum((x - self.offset_x) ** 2 for x, _ in self.still_samples) / len(self.still_samples))
-                        sy = math.sqrt(sum((y - self.offset_y) ** 2 for _, y in self.still_samples) / len(self.still_samples))
-                        self.deadzone = max(0.8, min(2.5, round(max(mdx + sx, mdy + sy), 2)))
+                        self.offset_x, self.offset_y, self.deadzone = compute_resting_stats(self.still_samples)
                         self.stage = BALLOON_ORDER[0]
                         self.cursor_x = 0.0
                         self.cursor_y = 0.0
@@ -1088,16 +1098,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
     def _finish_rezero(self, samples: list[tuple[int, int]]) -> bool:
         self.rezero_button.set_sensitive(True)
         if samples:
-            ox = sum(x for x, _ in samples) / len(samples)
-            oy = sum(y for _, y in samples) / len(samples)
-            mdx = sum(abs(x - ox) for x, _ in samples) / len(samples)
-            mdy = sum(abs(y - oy) for _, y in samples) / len(samples)
-            sx = math.sqrt(sum((x - ox) ** 2 for x, _ in samples) / len(samples))
-            sy = math.sqrt(sum((y - oy) ** 2 for _, y in samples) / len(samples))
+            ox, oy, dz = compute_resting_stats(samples)
             with self.lock:
-                self.config["offset_x"] = round(ox, 3)
-                self.config["offset_y"] = round(oy, 3)
-                self.config["deadzone"] = max(0.8, min(2.5, round(max(mdx + sx, mdy + sy), 2)))
+                self.config["offset_x"] = ox
+                self.config["offset_y"] = oy
+                self.config["deadzone"] = dz
                 save_config(self.config)
             self.cal_row.set_subtitle(self._format_cal_subtitle())
         else:
