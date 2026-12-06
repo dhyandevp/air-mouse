@@ -170,7 +170,9 @@ class SerialPacketReader:
                 except BlockingIOError:
                     break
                 if not chunk:
-                    raise OSError("USB serial device disconnected")
+                    if not os.path.exists(self.port):
+                        raise OSError("USB serial device disconnected")
+                    break
                 self._buf.extend(chunk)
                 if len(self._buf) > 4096:
                     # Keep only most recent lines if buffer backed up
@@ -191,6 +193,15 @@ class SerialPacketReader:
             r, _, _ = select.select([self.fd], [], [], timeout)
             if not r:
                 return None
+            try:
+                chunk = os.read(self.fd, 1024)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                if not os.path.exists(self.port):
+                    raise OSError("USB serial device disconnected")
+                return None
+            self._buf.extend(chunk)
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -209,6 +220,7 @@ def default_config() -> dict:
         "speed": DEFAULT_SPEED,
         "smoothing": DEFAULT_SMOOTHING,
         "mode": "wifi",
+        "allowed_ip": "",
         "setup_done": False,
         "x_axis": 0,
         "x_sign": 1,
@@ -228,6 +240,8 @@ def load_config() -> dict:
                     config[key] = float(data[key])
             if data.get("mode") in ("wifi", "usb"):
                 config["mode"] = data["mode"]
+            if isinstance(data.get("allowed_ip"), str):
+                config["allowed_ip"] = data["allowed_ip"].strip()
             if isinstance(data.get("setup_done"), bool):
                 config["setup_done"] = data["setup_done"]
             for key in ("x_axis", "y_axis"):
@@ -926,6 +940,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.mode_row.connect("notify::selected", self._on_mode_changed)
         receiver_group.add(self.mode_row)
 
+        self.esp_ip_row = Adw.EntryRow(title="ESP8266 IP (Optional filter)")
+        self.esp_ip_row.set_text(self.config.get("allowed_ip", ""))
+        self.esp_ip_row.connect("changed", self._on_esp_ip_changed)
+        receiver_group.add(self.esp_ip_row)
+
         self.status_row = Adw.ActionRow(
             title="Stopped",
             subtitle=self._ready_subtitle(),
@@ -1145,6 +1164,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
             else:
                 self.status_row.set_subtitle("Waiting for ESP8266 via USB (auto-connects)...")
         return True
+
+    def _on_esp_ip_changed(self, row: Adw.EntryRow) -> None:
+        with self.lock:
+            self.config["allowed_ip"] = row.get_text().strip()
+            save_config(self.config)
 
     def _on_mode_changed(self, combo: Adw.ComboRow, _pspec) -> None:
         new_mode = "usb" if combo.get_selected() == 1 else "wifi"
@@ -1504,6 +1528,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
                     continue
                 except OSError:
                     break
+                with self.lock:
+                    allowed = self.config.get("allowed_ip", "")
+                if allowed and addr[0] != allowed:
+                    continue
                 try:
                     dx, dy, left, right = map(int, data.decode().strip().split(","))
                 except ValueError:

@@ -16,6 +16,10 @@ struct WifiConfig {
 };
 
 WifiConfig wifiCfg;
+bool wifiAnnounced = false;
+int prevLeftUdp = 0;
+int prevRightUdp = 0;
+unsigned long lastUdpHeartbeat = 0;
 
 // --- Hardware & Tuning ---
 
@@ -224,6 +228,7 @@ void connectWifi() {
   IPAddress subnet(SUBNET_MASK);
   IPAddress dns(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
 
+  wifiAnnounced = false;
   WiFi.disconnect(true);
   WiFi.mode(WIFI_STA);
   WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
@@ -328,12 +333,27 @@ void loop() {
   char packet[32];
   snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
 
-  // Dual-mode output: always stream over USB Serial (115200) and over Wi-Fi UDP when connected
+  // Dual-mode output: always stream over USB Serial (115200);
+  // over Wi-Fi UDP send immediately on move/click + 250ms idle heartbeat to avoid packet queue lag
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
-    udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
-    udp.write(packet);
-    udp.endPacket();
+    if (!wifiAnnounced) {
+      wifiAnnounced = true;
+      Serial.print("WIFI_CONNECTED_IP:");
+      Serial.println(WiFi.localIP());
+    }
+    unsigned long nowMs = millis();
+    bool active = (dx != 0 || dy != 0 || leftBtn != prevLeftUdp || rightBtn != prevRightUdp);
+    if (active || (nowMs - lastUdpHeartbeat) >= 250) {
+      udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
+      udp.write(packet);
+      udp.endPacket();
+      prevLeftUdp = leftBtn;
+      prevRightUdp = rightBtn;
+      lastUdpHeartbeat = nowMs;
+    }
+  } else {
+    wifiAnnounced = false;
   }
 
   delay(8); // ~125 Hz update rate for lower click & cursor latency
