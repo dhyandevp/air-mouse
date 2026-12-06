@@ -423,7 +423,7 @@ class BalloonCalibrationWindow(Adw.Window):
                     self.x_sign = (-1 if net >= 0 else 1) if self.stage == "left" else (1 if net >= 0 else -1)
 
             raw = (adj_dx, adj_dy)
-            arena_speed = max(0.8, self.speed * 0.55)
+            arena_speed = 1.2
             if self.stage in ("left", "right"):
                 self.cursor_y = 0.0
                 if self.x_axis is not None:
@@ -512,7 +512,7 @@ class BalloonCalibrationWindow(Adw.Window):
                         mdy = sum(abs(y - self.offset_y) for _, y in self.still_samples) / len(self.still_samples)
                         sx = math.sqrt(sum((x - self.offset_x) ** 2 for x, _ in self.still_samples) / len(self.still_samples))
                         sy = math.sqrt(sum((y - self.offset_y) ** 2 for _, y in self.still_samples) / len(self.still_samples))
-                        self.deadzone = min(2.5, round(max(mdx + sx, mdy + sy), 2))
+                        self.deadzone = max(0.8, min(2.5, round(max(mdx + sx, mdy + sy), 2)))
                         self.stage = BALLOON_ORDER[0]
                         self.cursor_x = 0.0
                         self.cursor_y = 0.0
@@ -756,10 +756,14 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.cal_button.add_css_class("suggested-action")
         self.cal_button.connect("clicked", self._on_calibrate_clicked)
 
+        self.rezero_button = Gtk.Button(label="Re-Zero Drift")
+        self.rezero_button.connect("clicked", self._on_rezero_clicked)
+
         self.reset_button = Gtk.Button(label="Reset")
         self.reset_button.connect("clicked", self._on_reset_clicked)
 
         btn_box.append(self.cal_button)
+        btn_box.append(self.rezero_button)
         btn_box.append(self.reset_button)
         cal_group.add(btn_box)
 
@@ -910,6 +914,63 @@ class AirMouseWindow(Adw.ApplicationWindow):
             win.hint_text = msg
         return False
 
+    def _on_rezero_clicked(self, _btn: Gtk.Button) -> None:
+        self.rezero_button.set_sensitive(False)
+        self.cal_row.set_subtitle("Hold Air Mouse still... re-zeroing drift (1.5s)")
+        threading.Thread(target=self._rezero_worker, daemon=True).start()
+
+    def _rezero_worker(self) -> None:
+        samples: list[tuple[int, int]] = []
+        end_t = time.monotonic() + 1.5
+        if self.running:
+            with self.lock:
+                self._rezero_samples = samples
+                self._rezero_active = True
+            while time.monotonic() < end_t:
+                time.sleep(0.05)
+            with self.lock:
+                self._rezero_active = False
+        else:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind((UDP_IP, self.port))
+                sock.settimeout(0.15)
+                while time.monotonic() < end_t:
+                    try:
+                        data, _ = sock.recvfrom(1024)
+                    except socket.timeout:
+                        continue
+                    try:
+                        dx, dy, _, _ = map(int, data.decode().strip().split(","))
+                        samples.append((dx, dy))
+                    except ValueError:
+                        continue
+            except OSError:
+                pass
+            finally:
+                sock.close()
+
+        GLib.idle_add(self._finish_rezero, samples)
+
+    def _finish_rezero(self, samples: list[tuple[int, int]]) -> bool:
+        self.rezero_button.set_sensitive(True)
+        if samples:
+            ox = sum(x for x, _ in samples) / len(samples)
+            oy = sum(y for _, y in samples) / len(samples)
+            mdx = sum(abs(x - ox) for x, _ in samples) / len(samples)
+            mdy = sum(abs(y - oy) for _, y in samples) / len(samples)
+            sx = math.sqrt(sum((x - ox) ** 2 for x, _ in samples) / len(samples))
+            sy = math.sqrt(sum((y - oy) ** 2 for _, y in samples) / len(samples))
+            with self.lock:
+                self.config["offset_x"] = round(ox, 3)
+                self.config["offset_y"] = round(oy, 3)
+                self.config["deadzone"] = max(0.8, min(2.5, round(max(mdx + sx, mdy + sy), 2)))
+                save_config(self.config)
+            self.cal_row.set_subtitle(self._format_cal_subtitle())
+        else:
+            self.cal_row.set_subtitle("No packets received — check Wi-Fi")
+        return False
+
     def _on_reset_clicked(self, _btn: Gtk.Button) -> None:
         with self.lock:
             speed = self.config["speed"]
@@ -1007,6 +1068,12 @@ class AirMouseWindow(Adw.ApplicationWindow):
             if cal_win is not None and not cal_win.closed:
                 cal_win.feed_packet(dx, dy, 1 if (left or right) else 0)
                 continue
+
+            if getattr(self, "_rezero_active", False):
+                with self.lock:
+                    if getattr(self, "_rezero_active", False):
+                        self._rezero_samples.append((dx, dy))
+                        continue
 
             with self.lock:
                 offset_x = self.config["offset_x"]

@@ -17,6 +17,7 @@ const unsigned long TAP_GAP_MS          = 150; // Fast window to detect second t
 const unsigned long HOLD_MS             = 220; // Hold threshold for right-click & hold
 const unsigned long CLICK_PULSE_MS      = 65;  // Reliable click pulse width over UDP
 const unsigned long DRAG_UNLOCK_MS      = 120; // Freeze cursor during double-tap; unlock if held to drag
+const unsigned long POST_CLICK_FREEZE_MS = 100; // Freeze cursor briefly after release so finger lift doesn't move cursor
 
 WiFiUDP udp;
 float gyroXOffset = 0, gyroYOffset = 0, gyroZOffset = 0;
@@ -37,6 +38,7 @@ unsigned long stateTime = 0;
 unsigned long leftPulseUntil = 0;
 unsigned long rightPulseUntil = 0;
 unsigned long dragUnlockTime = 0;
+unsigned long postFreezeUntil = 0;
 bool freezeCursor = false;
 
 void readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
@@ -81,7 +83,11 @@ void updateButton(int &leftOut, int &rightOut) {
 
   leftOut = (now < leftPulseUntil) ? 1 : 0;
   rightOut = (now < rightPulseUntil) ? 1 : 0;
-  freezeCursor = (now < leftPulseUntil) || (now < rightPulseUntil);
+  // Freeze immediately on raw press (0ms, before debounce) and during post-click settle
+  freezeCursor = (now < leftPulseUntil) || (now < rightPulseUntil) || (now < postFreezeUntil);
+  if (reading && btnState != LEFT_HOLD && btnState != SECOND_DOWN) {
+    freezeCursor = true;
+  }
 
   switch (btnState) {
     case IDLE:
@@ -101,20 +107,20 @@ void updateButton(int &leftOut, int &rightOut) {
         btnState = LEFT_HOLD;
         leftOut = 1;
       } else {
-        freezeCursor = true; // Freeze while pressing button so cursor stays on target
+        freezeCursor = true;
       }
       break;
 
     case WAIT_SECOND_TAP:
-      freezeCursor = true; // Keep cursor locked while waiting for 2nd tap or left-click
+      freezeCursor = true;
       if (btnPressed) {
         btnState = SECOND_DOWN;
         rightPulseUntil = now + CLICK_PULSE_MS;
         dragUnlockTime = now + DRAG_UNLOCK_MS;
         rightOut = 1;
       } else if ((now - stateTime) >= TAP_GAP_MS) {
-        // Single tap confirmed -> Left Click pulse
         leftPulseUntil = now + CLICK_PULSE_MS;
+        postFreezeUntil = now + CLICK_PULSE_MS + POST_CLICK_FREEZE_MS;
         leftOut = 1;
         btnState = IDLE;
       }
@@ -122,19 +128,21 @@ void updateButton(int &leftOut, int &rightOut) {
 
     case SECOND_DOWN:
       if (btnPressed) {
-        rightOut = 1; // Double tap & hold -> Right Click held
+        rightOut = 1;
         if (now < dragUnlockTime) {
-          freezeCursor = true; // Keep cursor still during quick double-tap; allow drag if held
+          freezeCursor = true;
         }
       } else {
+        postFreezeUntil = now + POST_CLICK_FREEZE_MS;
         btnState = IDLE;
       }
       break;
 
     case LEFT_HOLD:
       if (btnPressed) {
-        leftOut = 1; // Single click & hold -> Left Click held (movement unlocked for drag)
+        leftOut = 1;
       } else {
+        postFreezeUntil = now + POST_CLICK_FREEZE_MS;
         btnState = IDLE;
       }
       break;
@@ -159,6 +167,7 @@ void setup() {
   Wire.write(0x04);
   Wire.endTransmission(true);
 
+  delay(300); // Let DLPF settle before sampling resting bias
   Serial.println("Keep sensor still... calibrating gyro.");
   calibrateGyro();
   Serial.println("Calibration done!");
