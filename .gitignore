@@ -1,0 +1,14 @@
+# Python virtual environment & caches
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local Wi-Fi / network credentials
+air_mouse/secrets.h
+
+# Build artifacts & OS files
+build/
+*.bin
+*.elf
+.DS_Store

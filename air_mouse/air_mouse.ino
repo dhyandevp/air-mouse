@@ -1,0 +1,216 @@
+#include <ESP8266WiFi.h>
+#include <WiFiUdp.h>
+#include <Wire.h>
+#include "secrets.h"
+
+// --- Hardware & Tuning ---
+
+const int MPU_ADDR  = 0x68;
+const int BTN_FLASH = D3; // GPIO 0 (onboard FLASH button, active LOW)
+
+const float SENSITIVITY = 0.35; // Increase for faster cursor
+const float DEADZONE    = 1.5;  // Ignores tiny hand tremors (deg/s)
+
+const unsigned long PRESS_DEBOUNCE_MS   = 8;   // Fast press response
+const unsigned long RELEASE_DEBOUNCE_MS = 20;  // Prevents accidental drop during drag/hold
+const unsigned long TAP_GAP_MS          = 150; // Fast window to detect second tap
+const unsigned long HOLD_MS             = 220; // Hold threshold for right-click & hold
+const unsigned long CLICK_PULSE_MS      = 65;  // Reliable click pulse width over UDP
+const unsigned long DRAG_UNLOCK_MS      = 120; // Freeze cursor during double-tap; unlock if held to drag
+
+WiFiUDP udp;
+float gyroXOffset = 0, gyroYOffset = 0, gyroZOffset = 0;
+
+enum BtnState {
+  IDLE,
+  FIRST_DOWN,
+  WAIT_SECOND_TAP,
+  SECOND_DOWN,
+  LEFT_HOLD
+};
+
+BtnState btnState = IDLE;
+bool rawBtnLast = false;
+bool btnPressed = false;
+unsigned long lastDebounceTime = 0;
+unsigned long stateTime = 0;
+unsigned long leftPulseUntil = 0;
+unsigned long rightPulseUntil = 0;
+unsigned long dragUnlockTime = 0;
+bool freezeCursor = false;
+
+void readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x43); // GYRO_XOUT_H register
+  Wire.endTransmission(false);
+  Wire.requestFrom(MPU_ADDR, 6, true);
+
+  gx = (Wire.read() << 8) | Wire.read();
+  gy = (Wire.read() << 8) | Wire.read();
+  gz = (Wire.read() << 8) | Wire.read();
+}
+
+void calibrateGyro() {
+  long sumX = 0, sumY = 0, sumZ = 0;
+  const int samples = 300;
+  for (int i = 0; i < samples; i++) {
+    int16_t gx, gy, gz;
+    readRawGyro(gx, gy, gz);
+    sumX += gx;
+    sumY += gy;
+    sumZ += gz;
+    delay(5);
+  }
+  gyroXOffset = sumX / (float)samples;
+  gyroYOffset = sumY / (float)samples;
+  gyroZOffset = sumZ / (float)samples;
+}
+
+void updateButton(int &leftOut, int &rightOut) {
+  unsigned long now = millis();
+  bool reading = (digitalRead(BTN_FLASH) == LOW);
+
+  if (reading != rawBtnLast) {
+    lastDebounceTime = now;
+    rawBtnLast = reading;
+  }
+  unsigned long reqDebounce = reading ? PRESS_DEBOUNCE_MS : RELEASE_DEBOUNCE_MS;
+  if ((now - lastDebounceTime) >= reqDebounce) {
+    btnPressed = reading;
+  }
+
+  leftOut = (now < leftPulseUntil) ? 1 : 0;
+  rightOut = (now < rightPulseUntil) ? 1 : 0;
+  freezeCursor = (now < leftPulseUntil) || (now < rightPulseUntil);
+
+  switch (btnState) {
+    case IDLE:
+      if (btnPressed) {
+        btnState = FIRST_DOWN;
+        stateTime = now;
+        freezeCursor = true;
+      }
+      break;
+
+    case FIRST_DOWN:
+      if (!btnPressed) {
+        btnState = WAIT_SECOND_TAP;
+        stateTime = now;
+        freezeCursor = true;
+      } else if ((now - stateTime) >= HOLD_MS) {
+        btnState = LEFT_HOLD;
+        leftOut = 1;
+      } else {
+        freezeCursor = true; // Freeze while pressing button so cursor stays on target
+      }
+      break;
+
+    case WAIT_SECOND_TAP:
+      freezeCursor = true; // Keep cursor locked while waiting for 2nd tap or left-click
+      if (btnPressed) {
+        btnState = SECOND_DOWN;
+        rightPulseUntil = now + CLICK_PULSE_MS;
+        dragUnlockTime = now + DRAG_UNLOCK_MS;
+        rightOut = 1;
+      } else if ((now - stateTime) >= TAP_GAP_MS) {
+        // Single tap confirmed -> Left Click pulse
+        leftPulseUntil = now + CLICK_PULSE_MS;
+        leftOut = 1;
+        btnState = IDLE;
+      }
+      break;
+
+    case SECOND_DOWN:
+      if (btnPressed) {
+        rightOut = 1; // Double tap & hold -> Right Click held
+        if (now < dragUnlockTime) {
+          freezeCursor = true; // Keep cursor still during quick double-tap; allow drag if held
+        }
+      } else {
+        btnState = IDLE;
+      }
+      break;
+
+    case LEFT_HOLD:
+      if (btnPressed) {
+        leftOut = 1; // Single click & hold -> Left Click held (movement unlocked for drag)
+      } else {
+        btnState = IDLE;
+      }
+      break;
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(BTN_FLASH, INPUT_PULLUP);
+
+  // Initialize MPU-6050
+  Wire.begin(D2, D1); // SDA, SCL
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B); // PWR_MGMT_1
+  Wire.write(0);    // Wake up MPU-6050
+  Wire.endTransmission(true);
+
+  // Enable hardware Digital Low-Pass Filter (DLPF_CFG = 4 -> 20Hz bandwidth)
+  // Strips high-frequency vibration & hand tremor right on the sensor
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1A); // CONFIG register
+  Wire.write(0x04);
+  Wire.endTransmission(true);
+
+  Serial.println("Keep sensor still... calibrating gyro.");
+  calibrateGyro();
+  Serial.println("Calibration done!");
+
+  // Connect to Wi-Fi with static IP
+  IPAddress localIP(STATIC_IP);
+  IPAddress gateway(GATEWAY_IP);
+  IPAddress subnet(SUBNET_MASK);
+  IPAddress dns(DNS_IP);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
+  WiFi.config(localIP, gateway, subnet, dns);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(300);
+    Serial.print(".");
+  }
+  Serial.print("\nConnected! IP: ");
+  Serial.println(WiFi.localIP());
+}
+
+void loop() {
+  int16_t rawX, rawY, rawZ;
+  readRawGyro(rawX, rawY, rawZ);
+
+  // Convert to deg/s (default sensitivity = 131 LSB/(deg/s))
+  float gx = (rawX - gyroXOffset) / 131.0;
+  float gz = (rawZ - gyroZOffset) / 131.0;
+
+  // Apply deadzone
+  if (abs(gx) < DEADZONE) gx = 0;
+  if (abs(gz) < DEADZONE) gz = 0;
+
+  // Map yaw (Z) to horizontal X, pitch (X) to vertical Y
+  int dx = (int)(-gz * SENSITIVITY);
+  int dy = (int)(-gx * SENSITIVITY);
+
+  int leftBtn = 0, rightBtn = 0;
+  updateButton(leftBtn, rightBtn);
+
+  if (freezeCursor) {
+    dx = 0;
+    dy = 0;
+  }
+
+  char packet[32];
+  snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
+
+  udp.beginPacket(PC_IP, UDP_PORT);
+  udp.write(packet);
+  udp.endPacket();
+
+  delay(8); // ~125 Hz update rate for lower click & cursor latency
+}
