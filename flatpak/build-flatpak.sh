@@ -23,10 +23,6 @@ exec python3 /app/bin/air_mouse.py "$@"
 EOF
 chmod +x "${APP_DIR}/files/bin/air-mouse"
 
-install -Dm644 "${ROOT_DIR}/air_mouse/air_mouse.ino" \
-  "${APP_DIR}/files/share/air-mouse/air_mouse/air_mouse.ino"
-install -Dm644 "${ROOT_DIR}/air_mouse/secrets.example.h" \
-  "${APP_DIR}/files/share/air-mouse/air_mouse/secrets.example.h"
 install -Dm644 "${ROOT_DIR}/flatpak/dev.dhyandev.AirMouse.desktop" \
   "${APP_DIR}/files/share/applications/dev.dhyandev.AirMouse.desktop"
 install -Dm644 "${ROOT_DIR}/flatpak/dev.dhyandev.AirMouse.metainfo.xml" \
