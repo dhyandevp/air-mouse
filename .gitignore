@@ -12,6 +12,8 @@ images and video/
 
 # Build artifacts & OS files
 build/
+tracking_core/target/
+*.so
 *.bin
 !web-flasher/firmware/air_mouse.ino.bin
 *.elf

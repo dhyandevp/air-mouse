@@ -51,17 +51,259 @@ BUS_VIRTUAL = 0x06
 
 INPUT_EVENT_FMT = "llHHi"
 
-CAL_PREP_SECS = 1.8
-CAL_RECORD_SECS = 2.5
-CAL_STEP_SECS = CAL_PREP_SECS + CAL_RECORD_SECS
 
-CAL_STEPS = [
-    ("still", "Step 1/5: Hold Air Mouse STILL"),
-    ("right", "Step 2/5: Move Air Mouse RIGHT →"),
-    ("left", "Step 3/5: Move Air Mouse LEFT ←"),
-    ("up", "Step 4/5: Move Air Mouse UP ↑"),
-    ("down", "Step 5/5: Move Air Mouse DOWN ↓"),
+# --- Native Rust Tracking & Calibration Core (FFI) ---
+
+def _load_rust_core() -> ctypes.CDLL:
+    here = Path(__file__).resolve().parent
+    candidates = [
+        here / "libair_mouse_core.so",
+        here / "tracking_core" / "target" / "release" / "libair_mouse_core.so",
+        Path("/app/lib/libair_mouse_core.so"),
+        Path("/usr/local/lib/libair_mouse_core.so"),
+    ]
+    for path in candidates:
+        if path.is_file():
+            return ctypes.CDLL(str(path))
+    raise RuntimeError(
+        "Missing libair_mouse_core.so. Build it with: cd tracking_core && cargo build --release"
+    )
+
+
+_CORE = _load_rust_core()
+
+
+class ParsedPacket(ctypes.Structure):
+    _fields_ = [
+        ("gyro", ctypes.c_double * 3),
+        ("left", ctypes.c_int32),
+        ("right", ctypes.c_int32),
+        ("dt_us", ctypes.c_uint32),
+        ("is_v2", ctypes.c_int32),
+        ("frozen", ctypes.c_int32),
+    ]
+
+
+class TrackerConfig(ctypes.Structure):
+    _fields_ = [
+        ("offset", ctypes.c_double * 3),
+        ("proj_x", ctypes.c_double * 3),
+        ("proj_y", ctypes.c_double * 3),
+        ("deadzone", ctypes.c_double),
+        ("speed", ctypes.c_double),
+        ("smoothing", ctypes.c_double),
+        ("invert_x", ctypes.c_int32),
+        ("invert_y", ctypes.c_int32),
+    ]
+
+
+class TrackOutput(ctypes.Structure):
+    _fields_ = [
+        ("move_x", ctypes.c_int32),
+        ("move_y", ctypes.c_int32),
+        ("left", ctypes.c_int32),
+        ("right", ctypes.c_int32),
+        ("vel_x", ctypes.c_double),
+        ("vel_y", ctypes.c_double),
+        ("is_v2", ctypes.c_int32),
+    ]
+
+
+class CalStatus(ctypes.Structure):
+    _fields_ = [
+        ("stage", ctypes.c_int32),
+        ("progress", ctypes.c_double),
+        ("speed_mag", ctypes.c_double),
+        ("sample_count", ctypes.c_uint32),
+        ("is_v2", ctypes.c_int32),
+        ("error_code", ctypes.c_int32),
+        ("has_packet", ctypes.c_int32),
+        ("can_confirm", ctypes.c_int32),
+        ("move_x", ctypes.c_int32),
+        ("move_y", ctypes.c_int32),
+        ("left", ctypes.c_int32),
+        ("right", ctypes.c_int32),
+        ("vel_x", ctypes.c_double),
+        ("vel_y", ctypes.c_double),
+        ("arena_x", ctypes.c_double),
+        ("arena_y", ctypes.c_double),
+        ("quadrants_mask", ctypes.c_uint32),
+        ("test_travel_px", ctypes.c_double),
+        ("target_hit", ctypes.c_int32),
+        ("offset", ctypes.c_double * 3),
+        ("proj_x", ctypes.c_double * 3),
+        ("proj_y", ctypes.c_double * 3),
+        ("deadzone", ctypes.c_double),
+        ("raw_vec", ctypes.c_double * 3),
+    ]
+
+
+_CORE.am_parse_line.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ParsedPacket)]
+_CORE.am_parse_line.restype = ctypes.c_int32
+
+_CORE.am_tracker_new.argtypes = []
+_CORE.am_tracker_new.restype = ctypes.c_void_p
+
+_CORE.am_tracker_free.argtypes = [ctypes.c_void_p]
+_CORE.am_tracker_free.restype = None
+
+_CORE.am_tracker_reset.argtypes = [ctypes.c_void_p]
+_CORE.am_tracker_reset.restype = None
+
+_CORE.am_tracker_process_line.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_double,
+    ctypes.POINTER(TrackerConfig),
+    ctypes.POINTER(TrackOutput),
 ]
+_CORE.am_tracker_process_line.restype = ctypes.c_int32
+
+_CORE.am_cal_new.argtypes = [ctypes.c_double, ctypes.c_double]
+_CORE.am_cal_new.restype = ctypes.c_void_p
+
+_CORE.am_cal_free.argtypes = [ctypes.c_void_p]
+_CORE.am_cal_free.restype = None
+
+_CORE.am_cal_set_tuning.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_double,
+    ctypes.c_double,
+    ctypes.c_int32,
+    ctypes.c_int32,
+]
+_CORE.am_cal_set_tuning.restype = None
+
+_CORE.am_cal_retry_step.argtypes = [ctypes.c_void_p, ctypes.c_double]
+_CORE.am_cal_retry_step.restype = None
+
+_CORE.am_cal_confirm_step.argtypes = [ctypes.c_void_p, ctypes.c_double]
+_CORE.am_cal_confirm_step.restype = None
+
+_CORE.am_cal_mark_target_hit.argtypes = [ctypes.c_void_p]
+_CORE.am_cal_mark_target_hit.restype = None
+
+_CORE.am_cal_tick.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.POINTER(CalStatus)]
+_CORE.am_cal_tick.restype = ctypes.c_int32
+
+_CORE.am_cal_feed_line.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_double,
+    ctypes.POINTER(CalStatus),
+]
+_CORE.am_cal_feed_line.restype = ctypes.c_int32
+
+_CORE.am_compute_resting_stats.argtypes = [
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.c_size_t,
+    ctypes.c_int32,
+    ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+]
+_CORE.am_compute_resting_stats.restype = ctypes.c_int32
+
+
+def rust_parse_line(raw: bytes) -> ParsedPacket | None:
+    pkt = ParsedPacket()
+    if _CORE.am_parse_line(raw, len(raw), ctypes.byref(pkt)) == 1:
+        return pkt
+    return None
+
+
+def rust_compute_resting_stats(
+    samples: list[tuple[float, float, float]], is_v2: bool
+) -> tuple[list[float], float]:
+    n = len(samples)
+    flat = (ctypes.c_double * (n * 3))()
+    for i, (x, y, z) in enumerate(samples):
+        flat[i * 3] = x
+        flat[i * 3 + 1] = y
+        flat[i * 3 + 2] = z
+    off_arr = (ctypes.c_double * 3)()
+    dz = ctypes.c_double(0.8)
+    _CORE.am_compute_resting_stats(flat, n, 1 if is_v2 else 0, off_arr, ctypes.byref(dz))
+    return [float(off_arr[0]), float(off_arr[1]), float(off_arr[2])], float(dz.value)
+
+
+class RustTracker:
+    """Managed handle around the native Rust tracking engine."""
+
+    def __init__(self) -> None:
+        self._ptr = _CORE.am_tracker_new()
+
+    def reset(self) -> None:
+        if self._ptr:
+            _CORE.am_tracker_reset(self._ptr)
+
+    def process_line(
+        self, raw: bytes, now_s: float, cfg: TrackerConfig
+    ) -> TrackOutput | None:
+        out = TrackOutput()
+        if _CORE.am_tracker_process_line(
+            self._ptr, raw, len(raw), now_s, ctypes.byref(cfg), ctypes.byref(out)
+        ) == 1:
+            return out
+        return None
+
+    def close(self) -> None:
+        if self._ptr:
+            _CORE.am_tracker_free(self._ptr)
+            self._ptr = None
+
+    def __del__(self) -> None:
+        self.close()
+
+
+class RustCalibration:
+    """Managed handle around the native Rust 4-stage calibration engine."""
+
+    def __init__(self, speed: float, smoothing: float) -> None:
+        self._ptr = _CORE.am_cal_new(speed, smoothing)
+
+    def set_tuning(
+        self, speed: float, smoothing: float, invert_x: bool, invert_y: bool
+    ) -> None:
+        if self._ptr:
+            _CORE.am_cal_set_tuning(
+                self._ptr, speed, smoothing, 1 if invert_x else 0, 1 if invert_y else 0
+            )
+
+    def retry_step(self, now_s: float) -> None:
+        if self._ptr:
+            _CORE.am_cal_retry_step(self._ptr, now_s)
+
+    def confirm_step(self, now_s: float) -> None:
+        if self._ptr:
+            _CORE.am_cal_confirm_step(self._ptr, now_s)
+
+    def mark_target_hit(self) -> None:
+        if self._ptr:
+            _CORE.am_cal_mark_target_hit(self._ptr)
+
+    def tick(self, now_s: float) -> CalStatus:
+        st = CalStatus()
+        if self._ptr:
+            _CORE.am_cal_tick(self._ptr, now_s, ctypes.byref(st))
+        return st
+
+    def feed_line(self, raw: bytes, now_s: float) -> CalStatus | None:
+        if not self._ptr:
+            return None
+        st = CalStatus()
+        if _CORE.am_cal_feed_line(self._ptr, raw, len(raw), now_s, ctypes.byref(st)) == 1:
+            return st
+        return None
+
+    def close(self) -> None:
+        if self._ptr:
+            _CORE.am_cal_free(self._ptr)
+            self._ptr = None
+
+    def __del__(self) -> None:
+        self.close()
 
 
 class UInputSetup(ctypes.Structure):
@@ -104,6 +346,8 @@ class UInputMouse:
             raise
 
     def _emit(self, ev_type: int, code: int, value: int) -> None:
+        if self.fd < 0:
+            return
         now = time.time()
         sec = int(now)
         usec = int((now - sec) * 1_000_000)
@@ -147,7 +391,7 @@ class SerialPacketReader:
 
     def __init__(self, port: str) -> None:
         self.port = port
-        self.fd = os.open(port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        self.fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         try:
             attrs = termios.tcgetattr(self.fd)
             attrs[0] = 0  # iflag: raw
@@ -156,21 +400,36 @@ class SerialPacketReader:
             attrs[3] = 0  # lflag: non-canonical, no echo
             attrs[4] = termios.B115200
             attrs[5] = termios.B115200
-            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VMIN] = 1
             attrs[6][termios.VTIME] = 0
-            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcsetattr(self.fd, termios.TCSAFLUSH, attrs)
+            time.sleep(0.05)
             termios.tcflush(self.fd, termios.TCIFLUSH)
         except Exception:
             os.close(self.fd)
             raise
         self._buf = bytearray()
 
-    def read_packet(self, timeout: float = 0.2) -> tuple[int, int, int, int] | None:
+    def read_line(self, timeout: float = 0.2) -> bytes | None:
+        deadline = time.monotonic() + timeout
         while True:
-            # Drain any ready OS serial bytes immediately to prevent buffer lag
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = bytes(self._buf[:nl]).strip()
+                del self._buf[: nl + 1]
+                if line:
+                    return line
+                continue
+
+            rem = max(0.0, deadline - time.monotonic())
+            r, _, _ = select.select([self.fd], [], [], rem)
+            if not r:
+                return None
+
+            # Drain available bytes once ready without spinning on empty reads
             while True:
                 try:
-                    chunk = os.read(self.fd, 1024)
+                    chunk = os.read(self.fd, 4096)
                 except BlockingIOError:
                     break
                 if not chunk:
@@ -179,33 +438,11 @@ class SerialPacketReader:
                     break
                 self._buf.extend(chunk)
                 if len(self._buf) > 4096:
-                    # Keep only most recent lines if buffer backed up
                     last_nl = self._buf.rfind(b"\n", 0, -512)
                     if last_nl != -1:
                         del self._buf[: last_nl + 1]
-
-            nl = self._buf.find(b"\n")
-            if nl != -1:
-                line = self._buf[:nl].decode(errors="ignore").strip()
-                del self._buf[: nl + 1]
-                try:
-                    dx, dy, left, right = map(int, line.split(","))
-                    return dx, dy, left, right
-                except ValueError:
-                    continue
-
-            r, _, _ = select.select([self.fd], [], [], timeout)
-            if not r:
-                return None
-            try:
-                chunk = os.read(self.fd, 1024)
-            except BlockingIOError:
-                continue
-            if not chunk:
-                if not os.path.exists(self.port):
-                    raise OSError("USB serial device disconnected")
-                return None
-            self._buf.extend(chunk)
+                if len(chunk) < 4096:
+                    break
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -218,19 +455,24 @@ class SerialPacketReader:
 
 def default_config() -> dict:
     return {
-        "offset_x": 0.0,
-        "offset_y": 0.0,
-        "deadzone": 0.5,
+        "offset": [0.0, 0.0, 0.0],
+        "proj_x": [0.0, 0.0, -1.0],
+        "proj_y": [-1.0, 0.0, 0.0],
+        "deadzone": 1.2,
+        "invert_x": False,
+        "invert_y": False,
         "speed": DEFAULT_SPEED,
         "smoothing": DEFAULT_SMOOTHING,
         "mode": "wifi",
         "allowed_ip": "",
         "setup_done": False,
-        "x_axis": 0,
-        "x_sign": 1,
-        "y_axis": 1,
-        "y_sign": 1,
     }
+
+
+def _parse_vec3(val: object, default: list[float]) -> list[float]:
+    if isinstance(val, list) and len(val) == 3 and all(isinstance(v, (int, float)) for v in val):
+        return [float(val[0]), float(val[1]), float(val[2])]
+    return list(default)
 
 
 def load_config() -> dict:
@@ -239,21 +481,26 @@ def load_config() -> dict:
         try:
             with CONFIG_PATH.open("r", encoding="utf-8") as f:
                 data = json.load(f)
-            for key in ("offset_x", "offset_y", "deadzone", "speed", "smoothing"):
+            config["offset"] = _parse_vec3(data.get("offset"), config["offset"])
+            config["proj_x"] = _parse_vec3(data.get("proj_x"), config["proj_x"])
+            config["proj_y"] = _parse_vec3(data.get("proj_y"), config["proj_y"])
+            for key in ("deadzone", "speed", "smoothing"):
                 if key in data and isinstance(data[key], (int, float)):
                     config[key] = float(data[key])
+            if isinstance(data.get("invert_x"), bool):
+                config["invert_x"] = data["invert_x"]
+            elif data.get("x_sign") == -1:
+                config["invert_x"] = True
+            if isinstance(data.get("invert_y"), bool):
+                config["invert_y"] = data["invert_y"]
+            elif data.get("y_sign") == -1:
+                config["invert_y"] = True
             if data.get("mode") in ("wifi", "usb"):
                 config["mode"] = data["mode"]
             if isinstance(data.get("allowed_ip"), str):
                 config["allowed_ip"] = data["allowed_ip"].strip()
             if isinstance(data.get("setup_done"), bool):
                 config["setup_done"] = data["setup_done"]
-            for key in ("x_axis", "y_axis"):
-                if key in data and data[key] in (0, 1):
-                    config[key] = int(data[key])
-            for key in ("x_sign", "y_sign"):
-                if key in data and data[key] in (-1, 1):
-                    config[key] = int(data[key])
         except (OSError, json.JSONDecodeError):
             pass
     return config
@@ -263,6 +510,20 @@ def save_config(config: dict) -> None:
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with CONFIG_PATH.open("w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
+
+
+def build_tracker_config(config: dict) -> TrackerConfig:
+    cfg = TrackerConfig()
+    for i in range(3):
+        cfg.offset[i] = config["offset"][i]
+        cfg.proj_x[i] = config["proj_x"][i]
+        cfg.proj_y[i] = config["proj_y"][i]
+    cfg.deadzone = config["deadzone"]
+    cfg.speed = config["speed"]
+    cfg.smoothing = config["smoothing"]
+    cfg.invert_x = 1 if config.get("invert_x", False) else 0
+    cfg.invert_y = 1 if config.get("invert_y", False) else 0
+    return cfg
 
 
 def is_autostart_enabled() -> bool:
@@ -294,50 +555,6 @@ def set_autostart_enabled(enabled: bool) -> None:
             AUTOSTART_PATH.unlink()
 
 
-class OneEuroFilter:
-    """Adaptive low-pass filter: suppresses slow hand tremor without adding sweep lag."""
-
-    def __init__(self, min_cutoff: float = 1.2, beta: float = 0.02, d_cutoff: float = 1.0) -> None:
-        self.min_cutoff = min_cutoff
-        self.beta = beta
-        self.d_cutoff = d_cutoff
-        self.x_prev: float | None = None
-        self.dx_prev = 0.0
-        self.t_prev: float | None = None
-
-    @staticmethod
-    def _alpha(dt: float, cutoff: float) -> float:
-        r = 2.0 * math.pi * cutoff * dt
-        return r / (r + 1.0)
-
-    def filter(self, x: float, t: float, min_cutoff: float, beta: float) -> float:
-        if self.t_prev is None or self.x_prev is None:
-            self.t_prev = t
-            self.x_prev = x
-            self.dx_prev = 0.0
-            return x
-
-        dt = max(0.004, min(0.1, t - self.t_prev))
-        self.t_prev = t
-
-        edx = (x - self.x_prev) / dt
-        a_d = self._alpha(dt, self.d_cutoff)
-        dx = a_d * edx + (1.0 - a_d) * self.dx_prev
-
-        cutoff = min_cutoff + beta * abs(dx)
-        a = self._alpha(dt, cutoff)
-        x_filtered = a * x + (1.0 - a) * self.x_prev
-
-        self.x_prev = x_filtered
-        self.dx_prev = dx
-        return x_filtered
-
-    def reset(self) -> None:
-        self.x_prev = None
-        self.dx_prev = 0.0
-        self.t_prev = None
-
-
 def drain_udp_socket(sock: socket.socket) -> None:
     """Flush any stale queued UDP datagrams without blocking."""
     prev_timeout = sock.gettimeout()
@@ -357,149 +574,115 @@ def drain_udp_socket(sock: socket.socket) -> None:
             pass
 
 
-def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float, float]:
-    """Compute outlier-resistant trimmed mean offsets and tremor deadzone."""
-    xs = sorted(x for x, _ in samples)
-    ys = sorted(y for _, y in samples)
-    trim = len(samples) // 10
-    if trim > 0 and len(samples) > 2 * trim:
-        xs = xs[trim:-trim]
-        ys = ys[trim:-trim]
-
-    ox = sum(xs) / len(xs)
-    oy = sum(ys) / len(ys)
-    mdx = sum(abs(x - ox) for x in xs) / len(xs)
-    mdy = sum(abs(y - oy) for y in ys) / len(ys)
-    sx = math.sqrt(sum((x - ox) ** 2 for x in xs) / len(xs))
-    sy = math.sqrt(sum((y - oy) ** 2 for y in ys) / len(ys))
-    # Only apply extra deadzone if there is actual resting jitter/bias;
-    # otherwise keep deadzone low (0.5) so 1-unit raw movements aren't swallowed.
-    raw_dz = round(max(mdx + sx, mdy + sy), 2)
-    deadzone = min(2.5, raw_dz) if raw_dz > 0.5 else 0.5
-    return round(ox, 3), round(oy, 3), deadzone
+CAL_STAGE_LABELS = (
+    "1. Desk",
+    "2. Hand",
+    "3. Right",
+    "4. Left",
+    "5. Up",
+    "6. Down",
+    "7. Aim Box",
+    "8. Live",
+)
 
 
-def compute_calibration(stage_samples: dict[str, list[tuple[int, int]]]) -> dict | None:
-    still = stage_samples.get("still", [])
-    if not still:
-        return None
+class CalibrationWindow(Adw.Window):
+    """8-step manual-confirm Guided Movement & Drift Calibration with live mouse test."""
 
-    offset_x = sum(x for x, _ in still) / len(still)
-    offset_y = sum(y for _, y in still) / len(still)
-
-    mean_dev_x = sum(abs(x - offset_x) for x, _ in still) / len(still)
-    mean_dev_y = sum(abs(y - offset_y) for _, y in still) / len(still)
-    std_x = math.sqrt(sum((x - offset_x) ** 2 for x, _ in still) / len(still))
-    std_y = math.sqrt(sum((y - offset_y) ** 2 for _, y in still) / len(still))
-    deadzone = min(2.5, round(max(mean_dev_x + std_x, mean_dev_y + std_y), 2))
-
-    def net_sum(key: str) -> tuple[float, float]:
-        pts = stage_samples.get(key, [])
-        thresh = max(1.0, deadzone)
-        sx = 0.0
-        sy = 0.0
-        for x, y in pts:
-            dx_c = x - offset_x
-            dy_c = y - offset_y
-            if abs(dx_c) > thresh:
-                sx += dx_c
-            if abs(dy_c) > thresh:
-                sy += dy_c
-        return sx, sy
-
-    rx_dx, rx_dy = net_sum("right")
-    lx_dx, lx_dy = net_sum("left")
-    ux_dx, ux_dy = net_sum("up")
-    dx_dx, dx_dy = net_sum("down")
-
-    horiz_dx = rx_dx - lx_dx
-    horiz_dy = rx_dy - lx_dy
-    if abs(horiz_dx) >= abs(horiz_dy):
-        x_axis = 0
-        x_sign = 1 if horiz_dx >= 0 else -1
-    else:
-        x_axis = 1
-        x_sign = 1 if horiz_dy >= 0 else -1
-
-    vert_dx = dx_dx - ux_dx
-    vert_dy = dx_dy - ux_dy
-    other_axis = 1 - x_axis
-    vert_vals = (vert_dx, vert_dy)
-    if abs(vert_vals[other_axis]) > 5.0 or abs(vert_vals[other_axis]) >= abs(vert_vals[x_axis]) * 0.5:
-        y_axis = other_axis
-    else:
-        y_axis = 0 if abs(vert_dx) >= abs(vert_dy) else 1
-    y_sign = 1 if vert_vals[y_axis] >= 0 else -1
-
-    return {
-        "offset_x": round(offset_x, 3),
-        "offset_y": round(offset_y, 3),
-        "deadzone": deadzone,
-        "x_axis": x_axis,
-        "x_sign": x_sign,
-        "y_axis": y_axis,
-        "y_sign": y_sign,
-    }
-
-
-BALLOON_ORDER = ("up", "down", "left", "right")
-BALLOON_META = {
-    "up": ("UP", (0.95, 0.36, 0.42)),
-    "down": ("DOWN", (0.30, 0.72, 0.96)),
-    "left": ("LEFT", (0.98, 0.72, 0.25)),
-    "right": ("RIGHT", (0.34, 0.85, 0.56)),
-}
-
-
-class BalloonCalibrationWindow(Adw.Window):
-    """Full-screen-style interactive Balloon Pop calibration arena."""
-
-    def __init__(self, parent: Adw.ApplicationWindow, speed: float, on_done) -> None:
-        super().__init__(transient_for=parent, modal=True, title="Balloon Calibration")
-        self.set_default_size(780, 560)
-        self.speed = max(1.0, speed)
+    def __init__(
+        self,
+        parent: Adw.ApplicationWindow,
+        speed: float,
+        smoothing: float,
+        on_done,
+    ) -> None:
+        super().__init__(transient_for=parent, modal=True, title="Mouse Calibration (8 Steps)")
+        self.set_default_size(840, 580)
+        self.speed = speed
+        self.smoothing = smoothing
         self.on_done = on_done
 
         self.lock = threading.RLock()
         self.closed = False
-        self.stage = "still"  # "still" -> "up" -> "down" -> "left" -> "right" -> "done"
-        self.still_start = time.monotonic()
-        self.still_duration = 2.5
-        self.still_samples: list[tuple[int, int]] = []
-
-        self.offset_x = 0.0
-        self.offset_y = 0.0
-        self.deadzone = 0.8
-
-        self.x_axis: int | None = None
-        self.x_sign: int = 1
-        self.y_axis: int | None = None
-        self.y_sign: int = 1
-
-        # Crosshair offset from center (-1.0..1.0 normalized, scaled to arena)
-        self.cursor_x = 0.0
-        self.cursor_y = 0.0
-        self.raw_travel_dx = 0.0
-        self.raw_travel_dy = 0.0
-        self.stage_sums: dict[str, list[float]] = {k: [0.0, 0.0] for k in BALLOON_ORDER}
+        self.engine = RustCalibration(speed, smoothing)
+        self.status = self.engine.tick(time.monotonic())
+        self.error_msg: str | None = None
+        self.prev_left = 0
         self.prev_right = 0
-
-        self.popped: set[str] = set()
-        self.pop_bursts: list[tuple[str, float]] = []
-        self.hint_text = "Hold your Air Mouse STILL for 2.5s..."
+        self._last_mouse: UInputMouse | None = None
+        self._saved = False
 
         toolbar_view = Adw.ToolbarView()
         header = Adw.HeaderBar()
         cancel_btn = Gtk.Button(label="Cancel")
         cancel_btn.connect("clicked", lambda _b: self.close())
         header.pack_start(cancel_btn)
+
+        self.retry_btn = Gtk.Button(label="Retry Step")
+        self.retry_btn.connect("clicked", self._on_retry_clicked)
+        header.pack_end(self.retry_btn)
         toolbar_view.add_top_bar(header)
+
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+
+        overlay = Gtk.Overlay()
+        overlay.set_hexpand(True)
+        overlay.set_vexpand(True)
 
         self.canvas = Gtk.DrawingArea()
         self.canvas.set_hexpand(True)
         self.canvas.set_vexpand(True)
         self.canvas.set_draw_func(self._on_draw)
-        toolbar_view.set_content(self.canvas)
+        overlay.set_child(self.canvas)
+
+        # Interactive target button shown only in Step 8 (Live Real-Mouse Test)
+        self.target_btn = Gtk.Button(label="Move Real Mouse Here & Click to Save")
+        self.target_btn.add_css_class("suggested-action")
+        self.target_btn.add_css_class("pill")
+        self.target_btn.set_halign(Gtk.Align.CENTER)
+        self.target_btn.set_valign(Gtk.Align.CENTER)
+        self.target_btn.set_margin_top(28)
+        self.target_btn.set_size_request(280, 68)
+        self.target_btn.set_visible(False)
+        self.target_btn.connect("clicked", self._on_save_clicked)
+        overlay.add_overlay(self.target_btn)
+
+        root_box.append(overlay)
+
+        # Bottom action & tuning bar
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        footer.set_margin_top(10)
+        footer.set_margin_bottom(12)
+        footer.set_margin_start(16)
+        footer.set_margin_end(16)
+
+        self.invert_x_check = Gtk.CheckButton(label="Invert Left / Right")
+        self.invert_x_check.set_visible(False)
+        self.invert_x_check.connect("toggled", self._on_tuning_changed)
+        self.invert_y_check = Gtk.CheckButton(label="Invert Up / Down")
+        self.invert_y_check.set_visible(False)
+        self.invert_y_check.connect("toggled", self._on_tuning_changed)
+        footer.append(self.invert_x_check)
+        footer.append(self.invert_y_check)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        footer.append(spacer)
+
+        self.confirm_btn = Gtk.Button(label="Next Step")
+        self.confirm_btn.add_css_class("suggested-action")
+        self.confirm_btn.set_sensitive(False)
+        self.confirm_btn.connect("clicked", self._on_confirm_clicked)
+        footer.append(self.confirm_btn)
+
+        self.save_btn = Gtk.Button(label="Save Calibration")
+        self.save_btn.add_css_class("suggested-action")
+        self.save_btn.set_visible(False)
+        self.save_btn.connect("clicked", self._on_save_clicked)
+        footer.append(self.save_btn)
+
+        root_box.append(footer)
+        toolbar_view.set_content(root_box)
         self.set_content(toolbar_view)
 
         self.connect("close-request", self._on_close)
@@ -508,141 +691,63 @@ class BalloonCalibrationWindow(Adw.Window):
     def _on_close(self, _win) -> bool:
         with self.lock:
             self.closed = True
+            if self._last_mouse is not None:
+                try:
+                    if self.prev_left:
+                        self._last_mouse.set_button(BTN_LEFT, False)
+                        self.prev_left = 0
+                    if self.prev_right:
+                        self._last_mouse.set_button(BTN_RIGHT, False)
+                        self.prev_right = 0
+                except OSError:
+                    pass
+                self._last_mouse = None
+            self.engine.close()
         return False
 
-    def _balloon_pos(self, key: str, w: float, h: float) -> tuple[float, float]:
-        cx, cy = w / 2.0, h / 2.0 + 18.0
-        dx = min(230.0, w * 0.30)
-        dy = min(155.0, h * 0.29)
-        if key == "up":
-            return cx, cy - dy
-        if key == "down":
-            return cx, cy + dy
-        if key == "left":
-            return cx - dx, cy
-        return cx + dx, cy
-
-    def feed_packet(self, dx: int, dy: int, clicked: int) -> None:
-        click_edge = (clicked == 1 and self.prev_right == 0)
-        self.prev_right = clicked
-
+    def _on_retry_clicked(self, _btn: Gtk.Button) -> None:
         with self.lock:
-            if self.closed or self.stage == "done":
-                return
+            self.error_msg = None
+            self.engine.retry_step(time.monotonic())
+            self.status = self.engine.tick(time.monotonic())
 
-            if self.stage == "still":
-                self.still_samples.append((dx, dy))
-                return
+    def _on_confirm_clicked(self, _btn: Gtk.Button) -> None:
+        with self.lock:
+            self.engine.confirm_step(time.monotonic())
+            self.status = self.engine.tick(time.monotonic())
+            if self.status.stage == 8:
+                self._commit_and_close()
 
-            adj_dx = dx - self.offset_x
-            adj_dy = dy - self.offset_y
-            if abs(adj_dx) <= self.deadzone:
-                adj_dx = 0.0
-            if abs(adj_dy) <= self.deadzone:
-                adj_dy = 0.0
+    def _on_save_clicked(self, _btn: Gtk.Button) -> None:
+        with self.lock:
+            self.engine.mark_target_hit()
+            self.status = self.engine.tick(time.monotonic())
+            self._commit_and_close()
 
-            self.raw_travel_dx += adj_dx
-            self.raw_travel_dy += adj_dy
-            if self.stage in self.stage_sums:
-                self.stage_sums[self.stage][0] += adj_dx
-                self.stage_sums[self.stage][1] += adj_dy
+    def _on_tuning_changed(self, _btn: Gtk.CheckButton) -> None:
+        with self.lock:
+            self.engine.set_tuning(
+                self.speed,
+                self.smoothing,
+                self.invert_x_check.get_active(),
+                self.invert_y_check.get_active(),
+            )
+            self.status = self.engine.tick(time.monotonic())
 
-            # Dynamically steer along the strongest movement axis without premature locking
-            raw = (adj_dx, adj_dy)
-            arena_speed = 1.6
-            if self.stage in ("up", "down"):
-                self.cursor_x = 0.0
-                if abs(self.raw_travel_dy) >= abs(self.raw_travel_dx):
-                    dyn_axis = 1
-                    dyn_net = self.raw_travel_dy
-                else:
-                    dyn_axis = 0
-                    dyn_net = self.raw_travel_dx
-                if abs(dyn_net) > 3.0:
-                    dyn_sign = (-1 if dyn_net >= 0 else 1) if self.stage == "up" else (1 if dyn_net >= 0 else -1)
-                    self.cursor_y += raw[dyn_axis] * dyn_sign * arena_speed
-            elif self.stage in ("left", "right"):
-                self.cursor_y = 0.0
-                if abs(self.raw_travel_dx) >= abs(self.raw_travel_dy):
-                    dyn_axis = 0
-                    dyn_net = self.raw_travel_dx
-                else:
-                    dyn_axis = 1
-                    dyn_net = self.raw_travel_dy
-                if abs(dyn_net) > 3.0:
-                    dyn_sign = (-1 if dyn_net >= 0 else 1) if self.stage == "left" else (1 if dyn_net >= 0 else -1)
-                    self.cursor_x += raw[dyn_axis] * dyn_sign * arena_speed
-
-            # Clamp crosshair inside arena
-            w = max(400.0, float(self.canvas.get_width() or 780))
-            h = max(300.0, float(self.canvas.get_height() or 520))
-            self.cursor_x = max(-w * 0.44, min(w * 0.44, self.cursor_x))
-            self.cursor_y = max(-h * 0.40, min(h * 0.40, self.cursor_y))
-
-            if click_edge:
-                self._try_pop_balloon(w, h)
-
-    def _try_pop_balloon(self, w: float, h: float) -> None:
-        if self.stage not in BALLOON_META:
+    def _commit_and_close(self) -> None:
+        if self._saved or self.closed:
             return
-        bx, by = self._balloon_pos(self.stage, w, h)
-        cx, cy = w / 2.0 + self.cursor_x, h / 2.0 + 18.0 + self.cursor_y
-        dist = math.hypot(cx - bx, cy - by)
-
-        moved_enough = (
-            (self.stage == "up" and self.cursor_y < -45)
-            or (self.stage == "down" and self.cursor_y > 45)
-            or (self.stage == "left" and self.cursor_x < -55)
-            or (self.stage == "right" and self.cursor_x > 55)
-        )
-
-        if dist <= 82.0 or moved_enough:
-            popped_key = self.stage
-            self.popped.add(popped_key)
-            self.pop_bursts.append((popped_key, time.monotonic()))
-
-            idx = BALLOON_ORDER.index(popped_key)
-            if idx + 1 < len(BALLOON_ORDER):
-                self.stage = BALLOON_ORDER[idx + 1]
-                self.cursor_x = 0.0
-                self.cursor_y = 0.0
-                self.raw_travel_dx = 0.0
-                self.raw_travel_dy = 0.0
-                label = BALLOON_META[self.stage][0]
-                self.hint_text = f"Move {label} to the glowing balloon and CLICK to pop!"
-            else:
-                self.stage = "done"
-                self.hint_text = "All balloons popped! Calibration saved."
-                # Compute final axes from full UP/DOWN and LEFT/RIGHT vectors
-                vert_dx = self.stage_sums["down"][0] - self.stage_sums["up"][0]
-                vert_dy = self.stage_sums["down"][1] - self.stage_sums["up"][1]
-                if abs(vert_dy) >= abs(vert_dx):
-                    y_axis = 1
-                    y_sign = 1 if vert_dy >= 0 else -1
-                else:
-                    y_axis = 0
-                    y_sign = 1 if vert_dx >= 0 else -1
-
-                x_axis = 1 - y_axis
-                horiz_vec = (
-                    self.stage_sums["right"][0] - self.stage_sums["left"][0],
-                    self.stage_sums["right"][1] - self.stage_sums["left"][1],
-                )
-                x_sign = 1 if horiz_vec[x_axis] >= 0 else -1
-
-                result = {
-                    "offset_x": round(self.offset_x, 3),
-                    "offset_y": round(self.offset_y, 3),
-                    "deadzone": self.deadzone,
-                    "x_axis": x_axis,
-                    "x_sign": x_sign,
-                    "y_axis": y_axis,
-                    "y_sign": y_sign,
-                }
-                GLib.timeout_add(650, self._finish_and_close, result)
-        else:
-            label = BALLOON_META[self.stage][0]
-            self.hint_text = f"Aim closer to the {label} balloon, then CLICK!"
+        self._saved = True
+        st = self.status
+        result = {
+            "offset": [round(st.offset[0], 3), round(st.offset[1], 3), round(st.offset[2], 3)],
+            "proj_x": [round(st.proj_x[0], 4), round(st.proj_x[1], 4), round(st.proj_x[2], 4)],
+            "proj_y": [round(st.proj_y[0], 4), round(st.proj_y[1], 4), round(st.proj_y[2], 4)],
+            "deadzone": round(st.deadzone, 2),
+            "invert_x": self.invert_x_check.get_active(),
+            "invert_y": self.invert_y_check.get_active(),
+        }
+        GLib.idle_add(self._finish_and_close, result)
 
     def _finish_and_close(self, result: dict) -> bool:
         if not self.closed:
@@ -650,136 +755,335 @@ class BalloonCalibrationWindow(Adw.Window):
             self.close()
         return False
 
+    def feed_line(
+        self, raw_line: bytes, now_s: float, mouse: UInputMouse | None = None
+    ) -> None:
+        with self.lock:
+            if self.closed or self.status.stage == 8:
+                return
+            self._last_mouse = mouse
+            st = self.engine.feed_line(raw_line, now_s)
+            if st is None:
+                return
+            self.status = st
+            self.error_msg = None
+
+            # Only move real OS /dev/uinput cursor in Step 8 (Live Mouse Test)
+            if st.stage == 7 and mouse is not None:
+                if st.move_x != 0 or st.move_y != 0:
+                    mouse.move(st.move_x, st.move_y)
+                if st.left != self.prev_left:
+                    mouse.set_button(BTN_LEFT, st.left == 1)
+                    self.prev_left = st.left
+                if st.right != self.prev_right:
+                    mouse.set_button(BTN_RIGHT, st.right == 1)
+                    self.prev_right = st.right
+            elif mouse is not None and (self.prev_left or self.prev_right):
+                if self.prev_left:
+                    mouse.set_button(BTN_LEFT, False)
+                    self.prev_left = 0
+                if self.prev_right:
+                    mouse.set_button(BTN_RIGHT, False)
+                    self.prev_right = 0
+
     def _on_tick(self) -> bool:
         with self.lock:
             if self.closed:
                 return False
-            if self.stage == "still":
-                elapsed = time.monotonic() - self.still_start
-                rem = max(0.0, self.still_duration - elapsed)
-                if elapsed >= self.still_duration:
-                    if self.still_samples:
-                        self.offset_x, self.offset_y, self.deadzone = compute_resting_stats(self.still_samples)
-                        self.stage = BALLOON_ORDER[0]
-                        self.cursor_x = 0.0
-                        self.cursor_y = 0.0
-                        self.raw_travel_dx = 0.0
-                        self.raw_travel_dy = 0.0
-                        self.hint_text = f"Move {BALLOON_META[self.stage][0]} to the glowing balloon and CLICK to pop!"
-                    else:
-                        self.still_start = time.monotonic()
-                        self.hint_text = "No packets yet — make sure Air Mouse is on..."
-                else:
-                    self.hint_text = f"Hold Air Mouse STILL... {rem:.1f}s ({len(self.still_samples)} samples)"
+            st = self.engine.tick(time.monotonic())
+            self.status = st
+
+        in_verify = (st.stage == 6)
+        in_live = (st.stage == 7)
+        self.target_btn.set_visible(in_live)
+        self.save_btn.set_visible(in_live)
+        self.confirm_btn.set_visible(not in_live)
+        self.invert_x_check.set_visible(in_verify or in_live)
+        self.invert_y_check.set_visible(in_verify or in_live)
+        if not in_live:
+            self.confirm_btn.set_sensitive(st.can_confirm == 1)
+            self.confirm_btn.set_label(
+                "Continue to Live Test" if in_verify else "Confirm & Next Step"
+            )
 
         self.canvas.queue_draw()
         return True
 
     def _on_draw(self, _area, cr: cairo.Context, width: int, height: int) -> None:
-        # Arena background (deep forest matching app logo)
         cr.set_source_rgb(0.095, 0.133, 0.114)
         cr.rectangle(0, 0, width, height)
         cr.fill()
 
-        now = time.monotonic()
-        cx, cy = width / 2.0, height / 2.0 + 18.0
+        with self.lock:
+            st = self.status
+            err = self.error_msg
 
-        # Subtle center axes
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.08)
-        cr.set_line_width(1.5)
-        cr.set_dash([6.0, 6.0])
-        cr.move_to(cx, 54)
-        cr.line_to(cx, height - 20)
-        cr.move_to(30, cy)
-        cr.line_to(width - 30, cy)
-        cr.stroke()
-        cr.set_dash([])
-
-        # Draw 4 balloons
-        for key in BALLOON_ORDER:
-            bx, by = self._balloon_pos(key, width, height)
-            label, (r, g, b) = BALLOON_META[key]
-
-            if key in self.popped:
-                # Popped ring
-                cr.set_source_rgba(r, g, b, 0.22)
-                cr.set_line_width(2.0)
-                cr.arc(bx, by, 44, 0, 2 * math.pi)
-                cr.stroke()
-                continue
-
-            is_active = (self.stage == key)
-            bob = math.sin(now * 3.5) * 5.0 if is_active else 0.0
-            by_bob = by + bob
-
-            if is_active:
-                glow_r = 58.0 + 6.0 * math.sin(now * 5.0)
-                cr.set_source_rgba(r, g, b, 0.25)
-                cr.arc(bx, by_bob, glow_r, 0, 2 * math.pi)
-                cr.fill()
-
-            # Balloon string
-            cr.set_source_rgba(0.85, 0.85, 0.9, 0.45 if is_active else 0.2)
-            cr.set_line_width(2.0)
-            cr.move_to(bx, by_bob + 46)
-            cr.line_to(bx, by_bob + 72)
-            cr.stroke()
-
-            # Balloon body
-            alpha = 0.95 if is_active else 0.30
-            cr.set_source_rgba(r, g, b, alpha)
-            cr.arc(bx, by_bob, 46, 0, 2 * math.pi)
+        # 8-step header strip
+        gap = 6.0
+        pad = 24.0
+        pill_w = (width - pad * 2.0 - gap * 7.0) / 8.0
+        for idx, label in enumerate(CAL_STAGE_LABELS):
+            px = pad + idx * (pill_w + gap)
+            py = 16.0
+            active = (st.stage == idx)
+            done = (st.stage > idx)
+            if active:
+                cr.set_source_rgba(0.90, 0.68, 0.17, 0.95)
+            elif done:
+                cr.set_source_rgba(0.33, 0.72, 0.45, 0.50)
+            else:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.10)
+            cr.rectangle(px, py, pill_w, 28.0)
             cr.fill()
 
-            # Shine highlight
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.32 if is_active else 0.1)
-            cr.arc(bx - 15, by_bob - 15, 11, 0, 2 * math.pi)
-            cr.fill()
-
-            # Label inside balloon
             cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-            cr.set_font_size(14.0)
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.98 if is_active else 0.5)
+            cr.set_font_size(11.5)
+            cr.set_source_rgba(0.08, 0.11, 0.09, 1.0) if active else cr.set_source_rgba(0.94, 0.94, 0.92, 0.88)
             ext = cr.text_extents(label)
-            cr.move_to(bx - ext.width / 2.0, by_bob + 5)
+            cr.move_to(px + (pill_w - ext.width) / 2.0, py + 18.5)
             cr.show_text(label)
 
-        # Pop burst animations
-        for key, t0 in self.pop_bursts:
-            age = now - t0
-            if age < 0.45:
-                bx, by = self._balloon_pos(key, width, height)
-                _, (r, g, b) = BALLOON_META[key]
-                prog = age / 0.45
-                cr.set_source_rgba(r, g, b, 1.0 - prog)
-                cr.set_line_width(3.0)
-                for ang_i in range(8):
-                    ang = ang_i * (math.pi / 4.0)
-                    r1 = 25 + 45 * prog
-                    r2 = 38 + 60 * prog
-                    cr.move_to(bx + math.cos(ang) * r1, by + math.sin(ang) * r1)
-                    cr.line_to(bx + math.cos(ang) * r2, by + math.sin(ang) * r2)
+        cx = width / 2.0
+        cy = height / 2.0 + 22.0
+
+        # Stage headline & subtext
+        if err:
+            title = err
+            subtitle = "Check USB / Wi-Fi connection and power on Air Mouse"
+        elif st.stage == 0:
+            if st.sample_count == 0:
+                title = "Step 1/8: Waiting for Air Mouse packets..."
+                subtitle = "Place Air Mouse flat on desk and make sure it is connected"
+            elif st.error_code == 1:
+                title = "Motion detected — keep Air Mouse flat on desk"
+                subtitle = f"Restarting zero-bias capture ({st.sample_count} samples)"
+            elif st.can_confirm:
+                title = "Step 1/8 Complete: Desk Zero-Bias Captured"
+                subtitle = f"{st.sample_count} calm samples collected — click 'Confirm & Next Step' when ready"
+            else:
+                title = "Step 1/8: Place Air Mouse Still on Desk"
+                subtitle = f"Measuring clean gyro zero-bias ({st.sample_count}/120 samples)"
+        elif st.stage == 1:
+            if st.can_confirm:
+                title = "Step 2/8 Complete: In-Hand Tremor Baseline Measured"
+                subtitle = f"{st.sample_count} samples — click 'Confirm & Next Step' to begin direction sweeps"
+            else:
+                title = "Step 2/8: Pick Up & Hold Steady in Your Normal Grip"
+                subtitle = f"Measuring natural hand tremor floor ({st.sample_count}/120 samples)"
+        elif st.stage == 2:
+            title = "Step 3/8: Sweep Air Mouse RIGHT →"
+            subtitle = (
+                "Ready! Click 'Confirm & Next Step' (or Retry Step)"
+                if st.can_confirm
+                else "Sweep steadily to the RIGHT, then click 'Confirm & Next Step'"
+            )
+        elif st.stage == 3:
+            if st.error_code == 2:
+                title = "Moved RIGHT instead of LEFT — click Retry & sweep LEFT ←"
+                subtitle = "Sweep smoothly to the LEFT (opposite to Step 3)"
+            else:
+                title = "Step 4/8: Sweep Air Mouse LEFT ←"
+                subtitle = (
+                    "Left axis verified! Click 'Confirm & Next Step'"
+                    if st.can_confirm
+                    else "Sweep steadily to the LEFT, then click 'Confirm & Next Step'"
+                )
+        elif st.stage == 4:
+            if st.error_code == 3:
+                title = "Matched Left/Right axis — click Retry & sweep UP ↑"
+                subtitle = "Pitch/tilt the Air Mouse UPWARD cleanly"
+            else:
+                title = "Step 5/8: Sweep Air Mouse UP ↑"
+                subtitle = (
+                    "Upward sweep captured! Click 'Confirm & Next Step'"
+                    if st.can_confirm
+                    else "Tilt/move steadily UPWARD, then click 'Confirm & Next Step'"
+                )
+        elif st.stage == 5:
+            if st.error_code == 3:
+                title = "Matched Left/Right axis — click Retry & sweep DOWN ↓"
+                subtitle = "Pitch/tilt the Air Mouse DOWNWARD cleanly"
+            elif st.error_code == 4:
+                title = "Moved UP instead of DOWN — click Retry & sweep DOWN ↓"
+                subtitle = "Sweep smoothly DOWNWARD (opposite to Step 5)"
+            else:
+                title = "Step 6/8: Sweep Air Mouse DOWN ↓"
+                subtitle = (
+                    "All 4 axes locked! Click 'Confirm & Next Step' to test aiming"
+                    if st.can_confirm
+                    else "Tilt/move steadily DOWNWARD, then click 'Confirm & Next Step'"
+                )
+        elif st.stage == 6:
+            hits = bin(st.quadrants_mask).count("1")
+            title = "Step 7/8: Aim Box — Move Cursor into Corners & Check Stillness"
+            subtitle = (
+                f"{hits}/4 corners touched | Deadzone {st.deadzone:.2f} | "
+                f"Hold still to confirm 0 drift, then click Continue"
+            )
+        elif st.stage == 7:
+            title = "Step 8/8: Real Mouse Active — Aim at Center Target & Click"
+            subtitle = (
+                f"Offset ({st.offset[0]:.2f}, {st.offset[1]:.2f}, {st.offset[2]:.2f}) | "
+                f"Deadzone {st.deadzone:.2f} | Real cursor travel {st.test_travel_px:.0f} px"
+            )
+        else:
+            title = "Calibration Complete!"
+            subtitle = "Saving calibrated tracking matrix..."
+
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(18.5)
+        cr.set_source_rgba(0.96, 0.95, 0.92, 1.0)
+        ext = cr.text_extents(title)
+        cr.move_to((width - ext.width) / 2.0, 82.0)
+        cr.show_text(title)
+
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        cr.set_font_size(13.0)
+        cr.set_source_rgba(0.84, 0.85, 0.82, 0.84)
+        ext2 = cr.text_extents(subtitle)
+        cr.move_to((width - ext2.width) / 2.0, 106.0)
+        cr.show_text(subtitle)
+
+        if st.stage in (0, 1, 2, 3, 4, 5):
+            ring_r = 96.0
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10)
+            cr.set_line_width(10.0)
+            cr.arc(cx, cy, ring_r, 0, 2 * math.pi)
+            cr.stroke()
+
+            if st.progress > 0.0:
+                if st.error_code != 0:
+                    cr.set_source_rgba(0.92, 0.38, 0.34, 0.95)
+                elif st.can_confirm:
+                    cr.set_source_rgba(0.34, 0.85, 0.56, 0.98)
+                else:
+                    cr.set_source_rgba(0.90, 0.68, 0.17, 0.98)
+                cr.set_line_width(10.0)
+                start_ang = -math.pi / 2.0
+                cr.arc(cx, cy, ring_r, start_ang, start_ang + 2 * math.pi * min(1.0, st.progress))
                 cr.stroke()
 
-        # Crosshair / cursor
-        if self.stage != "still":
-            px = cx + self.cursor_x
-            py = cy + self.cursor_y
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
-            cr.set_line_width(2.5)
-            cr.arc(px, py, 14, 0, 2 * math.pi)
-            cr.stroke()
-            cr.set_source_rgba(0.95, 0.72, 0.19, 1.0)
-            cr.arc(px, py, 5, 0, 2 * math.pi)
-            cr.fill()
+            if st.stage in (0, 1):
+                dot_r = min(40.0, 14.0 + st.speed_mag * 2.2)
+                ok = (st.error_code == 0)
+                cr.set_source_rgba(0.34, 0.85, 0.56, 0.25 if ok else 0.12)
+                cr.arc(cx, cy, dot_r + 12.0, 0, 2 * math.pi)
+                cr.fill()
+                cr.set_source_rgba(0.34, 0.85, 0.56, 0.92) if ok else cr.set_source_rgba(0.92, 0.38, 0.34, 0.92)
+                cr.arc(cx, cy, dot_r, 0, 2 * math.pi)
+                cr.fill()
+            else:
+                # Guide arrow that fills/scales dynamically with real detected travel
+                cr.set_source_rgba(
+                    0.34 if st.can_confirm else 0.96,
+                    0.85 if st.can_confirm else 0.95,
+                    0.56 if st.can_confirm else 0.92,
+                    0.95,
+                )
+                cr.set_line_width(6.0)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                span = 26.0 + 22.0 * min(1.0, st.progress)
+                if st.stage == 2:  # RIGHT
+                    cr.move_to(cx - span, cy)
+                    cr.line_to(cx + span, cy)
+                    cr.move_to(cx + span - 20.0, cy - 18.0)
+                    cr.line_to(cx + span, cy)
+                    cr.line_to(cx + span - 20.0, cy + 18.0)
+                elif st.stage == 3:  # LEFT
+                    cr.move_to(cx + span, cy)
+                    cr.line_to(cx - span, cy)
+                    cr.move_to(cx - span + 20.0, cy - 18.0)
+                    cr.line_to(cx - span, cy)
+                    cr.line_to(cx - span + 20.0, cy + 18.0)
+                elif st.stage == 4:  # UP
+                    cr.move_to(cx, cy + span)
+                    cr.line_to(cx, cy - span)
+                    cr.move_to(cx - 18.0, cy - span + 20.0)
+                    cr.line_to(cx, cy - span)
+                    cr.line_to(cx + 18.0, cy - span + 20.0)
+                elif st.stage == 5:  # DOWN
+                    cr.move_to(cx, cy - span)
+                    cr.line_to(cx, cy + span)
+                    cr.move_to(cx - 18.0, cy + span - 20.0)
+                    cr.line_to(cx, cy + span)
+                    cr.line_to(cx + 18.0, cy + span - 20.0)
+                cr.stroke()
 
-        # Top instruction banner
-        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-        cr.set_font_size(16.0)
-        cr.set_source_rgba(0.95, 0.96, 0.98, 1.0)
-        ext = cr.text_extents(self.hint_text)
-        cr.move_to((width - ext.width) / 2.0, 34.0)
-        cr.show_text(self.hint_text)
+                pct_txt = f"{int(st.progress * 100)}%"
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(14.0)
+                cr.set_source_rgba(0.90, 0.68, 0.17, 1.0)
+                p_ext = cr.text_extents(pct_txt)
+                cr.move_to(cx - p_ext.width / 2.0, cy + ring_r + 32.0)
+                cr.show_text(pct_txt)
+
+        elif st.stage == 6:
+            # Interactive sandboxed 4-quadrant verification arena
+            box_w = min(460.0, width - 120.0)
+            box_h = min(290.0, height - 180.0)
+            bx0 = cx - box_w / 2.0
+            by0 = cy - box_h / 2.0
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.05)
+            cr.rectangle(bx0, by0, box_w, box_h)
+            cr.fill()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.20)
+            cr.set_line_width(1.5)
+            cr.rectangle(bx0, by0, box_w, box_h)
+            cr.stroke()
+
+            # Crosshair axes
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10)
+            cr.move_to(cx, by0)
+            cr.line_to(cx, by0 + box_h)
+            cr.move_to(bx0, cy)
+            cr.line_to(bx0 + box_w, cy)
+            cr.stroke()
+
+            # 4 corner target zones
+            corners = (
+                (0, bx0 + 34.0, by0 + 34.0, "TL"),
+                (1, bx0 + box_w - 34.0, by0 + 34.0, "TR"),
+                (2, bx0 + 34.0, by0 + box_h - 34.0, "BL"),
+                (3, bx0 + box_w - 34.0, by0 + box_h - 34.0, "BR"),
+            )
+            for bit, qx, qy, qlabel in corners:
+                hit = bool(st.quadrants_mask & (1 << bit))
+                cr.set_source_rgba(0.34, 0.85, 0.56, 0.85 if hit else 0.22)
+                cr.arc(qx, qy, 20.0, 0, 2 * math.pi)
+                cr.fill() if hit else cr.stroke()
+                cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+                cr.set_font_size(11.0)
+                cr.set_source_rgba(0.08, 0.11, 0.09, 1.0) if hit else cr.set_source_rgba(0.94, 0.94, 0.92, 0.70)
+                qext = cr.text_extents(qlabel)
+                cr.move_to(qx - qext.width / 2.0, qy + 4.0)
+                cr.show_text(qlabel)
+
+            # Live arena cursor driven by calibrated Rust Tracker
+            px = cx + st.arena_x * (box_w * 0.46)
+            py = cy + st.arena_y * (box_h * 0.46)
+            cr.set_source_rgba(0.90, 0.68, 0.17, 0.98)
+            cr.arc(px, py, 11.0, 0, 2 * math.pi)
+            cr.fill()
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.95)
+            cr.set_line_width(2.0)
+            cr.arc(px, py, 16.0, 0, 2 * math.pi)
+            cr.stroke()
+
+        elif st.stage == 7:
+            # Target reticle behind the real GTK Target Button
+            cr.set_source_rgba(0.90, 0.68, 0.17, 0.18)
+            cr.arc(cx, cy, 152.0, 0, 2 * math.pi)
+            cr.fill()
+            vx = max(-120.0, min(120.0, st.vel_x * 0.25))
+            vy = max(-120.0, min(120.0, st.vel_y * 0.25))
+            if abs(vx) > 1.0 or abs(vy) > 1.0:
+                cr.set_source_rgba(0.34, 0.85, 0.56, 0.85)
+                cr.set_line_width(3.0)
+                cr.move_to(cx, cy)
+                cr.line_to(cx + vx, cy + vy)
+                cr.stroke()
+                cr.arc(cx + vx, cy + vy, 6.0, 0, 2 * math.pi)
+                cr.fill()
 
 
 def detect_local_ip() -> str:
@@ -914,7 +1218,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.serial_reader: SerialPacketReader | None = None
         self.mouse: UInputMouse | None = None
 
-        self.cal_window: BalloonCalibrationWindow | None = None
+        self.cal_window: CalibrationWindow | None = None
         self.last_ui_update = 0.0
         self.manual_stopped = False
         self._save_timer_id = 0
@@ -1033,10 +1337,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
         speed_group.add(self.smooth_scale)
         content.append(speed_group)
 
-        # Calibration group (Balloon Pop Arena)
-        cal_group = Adw.PreferencesGroup(title="Balloon Calibration")
+        # Calibration group (Guided Movement & Drift Calibration)
+        cal_group = Adw.PreferencesGroup(title="Calibration")
         self.cal_row = Adw.ActionRow(
-            title="Zero-Drift and Direction Mapping",
+            title="Movement and Drift Calibration",
             subtitle=self._format_cal_subtitle(),
         )
         cal_group.add(self.cal_row)
@@ -1045,7 +1349,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         btn_box.set_margin_top(10)
         btn_box.set_homogeneous(True)
 
-        self.cal_button = Gtk.Button(label="Calibrate (Pop Balloons)")
+        self.cal_button = Gtk.Button(label="Calibrate Mouse")
         self.cal_button.add_css_class("suggested-action")
         self.cal_button.connect("clicked", self._on_calibrate_clicked)
 
@@ -1065,11 +1369,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
         invert_box.set_halign(Gtk.Align.CENTER)
 
         self.invert_x_check = Gtk.CheckButton(label="Invert Left / Right")
-        self.invert_x_check.set_active(self.config["x_sign"] < 0)
+        self.invert_x_check.set_active(self.config.get("invert_x", False))
         self.invert_x_check.connect("toggled", self._on_invert_toggled)
 
         self.invert_y_check = Gtk.CheckButton(label="Invert Up / Down")
-        self.invert_y_check.set_active(self.config["y_sign"] < 0)
+        self.invert_y_check.set_active(self.config.get("invert_y", False))
         self.invert_y_check.connect("toggled", self._on_invert_toggled)
 
         invert_box.append(self.invert_x_check)
@@ -1155,13 +1459,16 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
     def _format_cal_subtitle(self) -> str:
         with self.lock:
-            ax_names = ("dx", "dy")
-            xs = "+" if self.config["x_sign"] > 0 else "-"
-            ys = "+" if self.config["y_sign"] > 0 else "-"
+            ox, oy, oz = self.config["offset"]
+            inv = []
+            if self.config.get("invert_x"):
+                inv.append("Inv-X")
+            if self.config.get("invert_y"):
+                inv.append("Inv-Y")
+            inv_str = f" | {', '.join(inv)}" if inv else ""
             return (
-                f"Offset: ({self.config['offset_x']}, {self.config['offset_y']}) | "
-                f"Deadzone: {self.config['deadzone']} | "
-                f"X={xs}{ax_names[self.config['x_axis']]}, Y={ys}{ax_names[self.config['y_axis']]}"
+                f"Offset: ({ox:.2f}, {oy:.2f}, {oz:.2f}) | "
+                f"Deadzone: {self.config['deadzone']:.2f}{inv_str}"
             )
 
     def _ready_subtitle(self) -> str:
@@ -1282,8 +1589,8 @@ class AirMouseWindow(Adw.ApplicationWindow):
         if getattr(self, "_syncing_invert", False):
             return
         with self.lock:
-            self.config["x_sign"] = -1 if self.invert_x_check.get_active() else 1
-            self.config["y_sign"] = -1 if self.invert_y_check.get_active() else 1
+            self.config["invert_x"] = self.invert_x_check.get_active()
+            self.config["invert_y"] = self.invert_y_check.get_active()
             save_config(self.config)
         self.cal_row.set_subtitle(self._format_cal_subtitle())
 
@@ -1291,8 +1598,8 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self._syncing_invert = True
         try:
             with self.lock:
-                self.invert_x_check.set_active(self.config["x_sign"] < 0)
-                self.invert_y_check.set_active(self.config["y_sign"] < 0)
+                self.invert_x_check.set_active(self.config.get("invert_x", False))
+                self.invert_y_check.set_active(self.config.get("invert_y", False))
         finally:
             self._syncing_invert = False
 
@@ -1305,12 +1612,15 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
         with self.lock:
             speed = self.config["speed"]
+            smoothing = self.config["smoothing"]
             already_running = self.running
 
         if already_running and self.sock is not None:
             drain_udp_socket(self.sock)
 
-        win = BalloonCalibrationWindow(self, speed, self._on_balloon_calibration_done)
+        win = CalibrationWindow(
+            self, speed, smoothing, self._on_calibration_done
+        )
         self.cal_window = win
         win.connect("close-request", self._on_cal_window_closed)
         win.present()
@@ -1322,7 +1632,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.cal_window = None
         return False
 
-    def _on_balloon_calibration_done(self, result: dict) -> None:
+    def _on_calibration_done(self, result: dict) -> None:
         with self.lock:
             self.config.update(result)
             save_config(self.config)
@@ -1333,11 +1643,20 @@ class AirMouseWindow(Adw.ApplicationWindow):
         mode = self.config["mode"]
         sock = None
         reader = None
+        temp_mouse = None
         try:
+            try:
+                temp_mouse = UInputMouse()
+            except OSError:
+                temp_mouse = None
+
             if mode == "usb":
                 dev = find_serial_port()
                 if not dev:
-                    GLib.idle_add(self._set_cal_error, "No USB serial device found (/dev/ttyUSB* or /dev/ttyACM*)")
+                    GLib.idle_add(
+                        self._set_cal_error,
+                        "No USB serial device found (/dev/ttyUSB* or /dev/ttyACM*)",
+                    )
                     return
                 reader = SerialPacketReader(dev)
             else:
@@ -1351,16 +1670,17 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 sock.close()
             if reader is not None:
                 reader.close()
+            if temp_mouse is not None:
+                temp_mouse.close()
             GLib.idle_add(self._set_cal_error, f"Connection error: {exc}")
             return
 
         try:
             while self.cal_window is not None and not self.cal_window.closed:
                 if reader is not None:
-                    pkt = reader.read_packet(timeout=0.15)
-                    if pkt is None:
+                    raw_line = reader.read_line(timeout=0.15)
+                    if raw_line is None:
                         continue
-                    dx, dy, left, right = pkt
                 else:
                     try:
                         data, addr = sock.recvfrom(1024)
@@ -1370,23 +1690,28 @@ class AirMouseWindow(Adw.ApplicationWindow):
                         allowed = self.config.get("allowed_ip", "")
                     if allowed and addr[0] != allowed:
                         continue
-                    try:
-                        dx, dy, left, right = map(int, data.decode().strip().split(","))
-                    except ValueError:
-                        continue
+                    raw_line = data.strip()
                 win = self.cal_window
                 if win is not None:
-                    win.feed_packet(dx, dy, 1 if (left or right) else 0)
+                    win.feed_line(raw_line, time.monotonic(), temp_mouse)
         finally:
             if sock is not None:
                 sock.close()
             if reader is not None:
                 reader.close()
+            if temp_mouse is not None:
+                try:
+                    temp_mouse.set_button(BTN_LEFT, False)
+                    temp_mouse.set_button(BTN_RIGHT, False)
+                except OSError:
+                    pass
+                temp_mouse.close()
 
     def _set_cal_error(self, msg: str) -> bool:
         win = self.cal_window
         if win is not None:
-            win.hint_text = msg
+            with win.lock:
+                win.error_msg = msg
         return False
 
     def _on_rezero_clicked(self, _btn: Gtk.Button) -> None:
@@ -1395,11 +1720,13 @@ class AirMouseWindow(Adw.ApplicationWindow):
         threading.Thread(target=self._rezero_worker, daemon=True).start()
 
     def _rezero_worker(self) -> None:
-        samples: list[tuple[int, int]] = []
+        samples: list[tuple[float, float, float]] = []
+        is_v2_ref = [True]
         end_t = time.monotonic() + 1.5
         if self.running:
             with self.lock:
                 self._rezero_samples = samples
+                self._rezero_is_v2 = is_v2_ref
                 self._rezero_active = True
             while time.monotonic() < end_t:
                 time.sleep(0.05)
@@ -1421,19 +1748,19 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
                 while time.monotonic() < end_t and (sock is not None or reader is not None):
                     if reader is not None:
-                        pkt = reader.read_packet(timeout=0.15)
-                        if pkt is not None:
-                            samples.append((pkt[0], pkt[1]))
+                        raw_line = reader.read_line(timeout=0.15)
+                        if raw_line is None:
+                            continue
                     else:
                         try:
                             data, _ = sock.recvfrom(1024)
                         except socket.timeout:
                             continue
-                        try:
-                            dx, dy, _, _ = map(int, data.decode().strip().split(","))
-                            samples.append((dx, dy))
-                        except ValueError:
-                            continue
+                        raw_line = data.strip()
+                    pkt = rust_parse_line(raw_line)
+                    if pkt is not None:
+                        is_v2_ref[0] = (pkt.is_v2 != 0)
+                        samples.append((pkt.gyro[0], pkt.gyro[1], pkt.gyro[2]))
             except OSError:
                 pass
             finally:
@@ -1442,29 +1769,28 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 if reader is not None:
                     reader.close()
 
-        GLib.idle_add(self._finish_rezero, samples)
+        GLib.idle_add(self._finish_rezero, samples, is_v2_ref[0])
 
-    def _finish_rezero(self, samples: list[tuple[int, int]]) -> bool:
+    def _finish_rezero(
+        self, samples: list[tuple[float, float, float]], is_v2: bool
+    ) -> bool:
         self.rezero_button.set_sensitive(True)
         if samples:
-            ox, oy, dz = compute_resting_stats(samples)
+            offset, dz = rust_compute_resting_stats(samples, is_v2)
             with self.lock:
-                self.config["offset_x"] = ox
-                self.config["offset_y"] = oy
+                self.config["offset"] = offset
                 self.config["deadzone"] = dz
                 save_config(self.config)
             self.cal_row.set_subtitle(self._format_cal_subtitle())
         else:
-            self.cal_row.set_subtitle("No packets received — check Wi-Fi")
+            self.cal_row.set_subtitle("No packets received — check connection")
         return False
 
     def _on_reset_clicked(self, _btn: Gtk.Button) -> None:
         with self.lock:
-            speed = self.config["speed"]
-            smoothing = self.config["smoothing"]
-            self.config = default_config()
-            self.config["speed"] = speed
-            self.config["smoothing"] = smoothing
+            defaults = default_config()
+            for key in ("offset", "proj_x", "proj_y", "deadzone", "invert_x", "invert_y"):
+                self.config[key] = defaults[key]
             save_config(self.config)
         self._sync_invert_checks()
         self.cal_row.set_subtitle(self._format_cal_subtitle())
@@ -1562,122 +1888,88 @@ class AirMouseWindow(Adw.ApplicationWindow):
     def _receiver_loop(self) -> None:
         prev_left = 0
         prev_right = 0
-        accum_x = 0.0
-        accum_y = 0.0
-        filter_x = OneEuroFilter()
-        filter_y = OneEuroFilter()
-
-        while self.stop_event is not None and not self.stop_event.is_set():
-            if self.serial_reader is not None:
-                try:
-                    pkt = self.serial_reader.read_packet(timeout=0.05)
-                except OSError:
-                    GLib.idle_add(self._on_usb_disconnected)
-                    break
-                if pkt is None:
-                    continue
-                dx, dy, left, right = pkt
-                source_label = self.serial_reader.port
-            elif self.sock is not None:
-                try:
-                    data, addr = self.sock.recvfrom(1024)
-                except socket.timeout:
-                    filter_x.reset()
-                    filter_y.reset()
-                    accum_x = 0.0
-                    accum_y = 0.0
-                    continue
-                except OSError:
-                    break
-                with self.lock:
-                    allowed = self.config.get("allowed_ip", "")
-                if allowed and addr[0] != allowed:
-                    continue
-                try:
-                    dx, dy, left, right = map(int, data.decode().strip().split(","))
-                except ValueError:
-                    continue
-                source_label = addr[0]
-            else:
-                break
-
-            now = time.monotonic()
-            cal_win = self.cal_window
-            if cal_win is not None and not cal_win.closed:
-                cal_win.feed_packet(dx, dy, 1 if (left or right) else 0)
-                continue
-
-            if getattr(self, "_rezero_active", False):
-                with self.lock:
-                    if getattr(self, "_rezero_active", False):
-                        self._rezero_samples.append((dx, dy))
+        tracker = RustTracker()
+        try:
+            while self.stop_event is not None and not self.stop_event.is_set():
+                if self.serial_reader is not None:
+                    try:
+                        raw_line = self.serial_reader.read_line(timeout=0.05)
+                    except OSError:
+                        GLib.idle_add(self._on_usb_disconnected)
+                        break
+                    if raw_line is None:
                         continue
+                    source_label = self.serial_reader.port
+                elif self.sock is not None:
+                    try:
+                        data, addr = self.sock.recvfrom(1024)
+                    except socket.timeout:
+                        tracker.reset()
+                        continue
+                    except OSError:
+                        break
+                    with self.lock:
+                        allowed = self.config.get("allowed_ip", "")
+                    if allowed and addr[0] != allowed:
+                        continue
+                    raw_line = data.strip()
+                    source_label = addr[0]
+                else:
+                    break
 
-            with self.lock:
-                offset_x = self.config["offset_x"]
-                offset_y = self.config["offset_y"]
-                deadzone = self.config["deadzone"]
-                speed = self.config["speed"]
-                smoothing = self.config["smoothing"]
-                x_axis = self.config["x_axis"]
-                x_sign = self.config["x_sign"]
-                y_axis = self.config["y_axis"]
-                y_sign = self.config["y_sign"]
+                now = time.monotonic()
+                cal_win = self.cal_window
+                if cal_win is not None and not cal_win.closed:
+                    cal_win.feed_line(raw_line, now, self.mouse)
+                    continue
 
-            raw = (dx - offset_x, dy - offset_y)
-            adj_x = raw[x_axis] * x_sign
-            adj_y = raw[y_axis] * y_sign
+                if getattr(self, "_rezero_active", False):
+                    pkt = rust_parse_line(raw_line)
+                    if pkt is not None:
+                        with self.lock:
+                            if getattr(self, "_rezero_active", False):
+                                self._rezero_is_v2[0] = (pkt.is_v2 != 0)
+                                self._rezero_samples.append(
+                                    (pkt.gyro[0], pkt.gyro[1], pkt.gyro[2])
+                                )
+                                continue
 
-            if abs(adj_x) <= deadzone:
-                adj_x = 0.0
-            if abs(adj_y) <= deadzone:
-                adj_y = 0.0
+                with self.lock:
+                    cfg = build_tracker_config(self.config)
 
-            if smoothing > 0.01:
-                # Map smoothing 0.0..0.8 -> min_cutoff 3.0..0.25 Hz, beta 0.06..0.004
-                ratio = min(1.0, smoothing / 0.8)
-                min_cutoff = 3.0 - 2.75 * ratio
-                beta = 0.06 - 0.056 * ratio
-                smooth_x = filter_x.filter(adj_x, now, min_cutoff, beta)
-                smooth_y = filter_y.filter(adj_y, now, min_cutoff, beta)
-            else:
-                smooth_x = adj_x
-                smooth_y = adj_y
+                out = tracker.process_line(raw_line, now, cfg)
+                if out is None:
+                    continue
 
-            accum_x += smooth_x * speed
-            accum_y += smooth_y * speed
+                btn_changed = (out.left != prev_left) or (out.right != prev_right)
 
-            move_x = int(accum_x)
-            move_y = int(accum_y)
-            accum_x -= move_x
-            accum_y -= move_y
+                if self.mouse is not None:
+                    if out.move_x != 0 or out.move_y != 0:
+                        self.mouse.move(out.move_x, out.move_y)
 
-            btn_changed = (left != prev_left) or (right != prev_right)
+                    if out.left != prev_left:
+                        self.mouse.set_button(BTN_LEFT, out.left == 1)
+                        prev_left = out.left
 
-            if self.mouse is not None:
-                if move_x != 0 or move_y != 0:
-                    self.mouse.move(move_x, move_y)
+                    if out.right != prev_right:
+                        self.mouse.set_button(BTN_RIGHT, out.right == 1)
+                        prev_right = out.right
 
-                if left != prev_left:
-                    self.mouse.set_button(BTN_LEFT, left == 1)
-                    prev_left = left
-
-                if right != prev_right:
-                    self.mouse.set_button(BTN_RIGHT, right == 1)
-                    prev_right = right
-
-            if btn_changed or (now - self.last_ui_update >= 0.15):
-                self.last_ui_update = now
-                btns = []
-                if left:
-                    btns.append("LEFT")
-                if right:
-                    btns.append("RIGHT")
-                btn_str = f"  |  {'+'.join(btns)}" if btns else ""
-                GLib.idle_add(
-                    self._update_status_subtitle,
-                    f"Connected: {source_label}  |  dx={dx}, dy={dy}{btn_str}",
-                )
+                if btn_changed or (now - self.last_ui_update >= 0.15):
+                    self.last_ui_update = now
+                    btns = []
+                    if out.left:
+                        btns.append("LEFT")
+                    if out.right:
+                        btns.append("RIGHT")
+                    btn_str = f"  |  {'+'.join(btns)}" if btns else ""
+                    proto = "V2" if out.is_v2 else "Legacy"
+                    GLib.idle_add(
+                        self._update_status_subtitle,
+                        f"Connected ({proto}): {source_label}  |  vel=({out.vel_x:+.0f}, {out.vel_y:+.0f}){btn_str}",
+                    )
+        finally:
+            tracker.close()
 
     def _on_usb_disconnected(self) -> bool:
         self._stop_receiver()

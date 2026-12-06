@@ -1,0 +1,4 @@
+# Protect CI workflows, harness rules, and test suites
+/.github/ @dhyandevp
+/AGENTS.md @dhyandevp
+/product\ website/src/test/ @dhyandevp

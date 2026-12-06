@@ -24,19 +24,18 @@ bool wifiAnnounced = false;
 const int MPU_ADDR  = 0x68;
 const int BTN_FLASH = D3; // GPIO 0 (onboard FLASH button, active LOW)
 
-const float SENSITIVITY = 0.28; // Lower speed for steadier control
-const float DEADZONE    = 2.0;  // Stronger deadzone to suppress hand tremors (deg/s)
-
-const unsigned long PRESS_DEBOUNCE_MS   = 8;   // Fast press response
-const unsigned long RELEASE_DEBOUNCE_MS = 20;  // Prevents accidental drop during drag/hold
-const unsigned long TAP_GAP_MS          = 150; // Fast window to detect second tap
-const unsigned long HOLD_MS             = 220; // Hold threshold for right-click & hold
-const unsigned long CLICK_PULSE_MS      = 65;  // Reliable click pulse width over UDP
-const unsigned long DRAG_UNLOCK_MS      = 120; // Freeze cursor during double-tap; unlock if held to drag
+const unsigned long LOOP_INTERVAL_US    = 8000; // 125 Hz fixed-cadence sampling
+const unsigned long PRESS_DEBOUNCE_MS   = 8;    // Fast press response
+const unsigned long RELEASE_DEBOUNCE_MS = 20;   // Prevents accidental drop during drag/hold
+const unsigned long TAP_GAP_MS          = 150;  // Fast window to detect second tap
+const unsigned long HOLD_MS             = 220;  // Hold threshold for right-click & hold
+const unsigned long CLICK_PULSE_MS      = 65;   // Reliable click pulse width over UDP
+const unsigned long DRAG_UNLOCK_MS      = 120;  // Freeze cursor during double-tap; unlock if held to drag
 const unsigned long POST_CLICK_FREEZE_MS = 100; // Freeze cursor briefly after release so finger lift doesn't move cursor
 
 WiFiUDP udp;
 float gyroXOffset = 0, gyroYOffset = 0, gyroZOffset = 0;
+unsigned long lastSampleUs = 0;
 
 enum BtnState {
   IDLE,
@@ -61,6 +60,13 @@ unsigned long dragUnlockTime = 0;
 unsigned long postFreezeUntil = 0;
 bool freezeCursor = false;
 
+void writeMpuReg(uint8_t reg, uint8_t val) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(reg);
+  Wire.write(val);
+  Wire.endTransmission(true);
+}
+
 void readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x43); // GYRO_XOUT_H register
@@ -73,19 +79,34 @@ void readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
 }
 
 void calibrateGyro() {
-  long sumX = 0, sumY = 0, sumZ = 0;
-  const int samples = 120;
-  for (int i = 0; i < samples; i++) {
-    int16_t gx, gy, gz;
-    readRawGyro(gx, gy, gz);
-    sumX += gx;
-    sumY += gy;
-    sumZ += gz;
-    delay(3);
+  const int samples = 220;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    long sumX = 0, sumY = 0, sumZ = 0;
+    int16_t minX = 32767, maxX = -32768;
+    int16_t minY = 32767, maxY = -32768;
+    int16_t minZ = 32767, maxZ = -32768;
+    for (int i = 0; i < samples; i++) {
+      int16_t gx, gy, gz;
+      readRawGyro(gx, gy, gz);
+      sumX += gx;
+      sumY += gy;
+      sumZ += gz;
+      if (gx < minX) minX = gx;
+      if (gx > maxX) maxX = gx;
+      if (gy < minY) minY = gy;
+      if (gy > maxY) maxY = gy;
+      if (gz < minZ) minZ = gz;
+      if (gz > maxZ) maxZ = gz;
+      delay(3);
+    }
+    gyroXOffset = sumX / (float)samples;
+    gyroYOffset = sumY / (float)samples;
+    gyroZOffset = sumZ / (float)samples;
+    // Retry if sensor was clearly moving (> ~8 deg/s span) during boot
+    if ((maxX - minX) < 1050 && (maxY - minY) < 1050 && (maxZ - minZ) < 1050) {
+      break;
+    }
   }
-  gyroXOffset = sumX / (float)samples;
-  gyroYOffset = sumY / (float)samples;
-  gyroZOffset = sumZ / (float)samples;
 }
 
 void updateButton(int &leftOut, int &rightOut) {
@@ -281,19 +302,13 @@ void setup() {
   Serial.setTimeout(50);
   pinMode(BTN_FLASH, INPUT_PULLUP);
 
-  // Initialize MPU-6050
+  // Initialize MPU-6050 over 400 kHz Fast I2C
   Wire.begin(D2, D1); // SDA, SCL
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x6B); // PWR_MGMT_1
-  Wire.write(0);    // Wake up MPU-6050
-  Wire.endTransmission(true);
-
-  // Enable hardware Digital Low-Pass Filter (DLPF_CFG = 5 -> 10Hz bandwidth)
-  // Strongly attenuates 8-12 Hz hand tremor right on the sensor
-  Wire.beginTransmission(MPU_ADDR);
-  Wire.write(0x1A); // CONFIG register
-  Wire.write(0x05);
-  Wire.endTransmission(true);
+  Wire.setClock(400000);
+  writeMpuReg(0x6B, 0x01); // PWR_MGMT_1: Wake up using X-gyro PLL reference
+  writeMpuReg(0x19, 0x07); // SMPLRT_DIV: 1 kHz / (1 + 7) = 125 Hz internal sample rate
+  writeMpuReg(0x1A, 0x04); // CONFIG: DLPF_CFG = 4 (~20 Hz bandwidth, 8.3 ms delay)
+  writeMpuReg(0x1B, 0x00); // GYRO_CONFIG: +/- 250 deg/s (131 LSB/(deg/s))
 
   delay(150); // Let DLPF settle before sampling resting bias
   Serial.println("Keep sensor still... calibrating gyro.");
@@ -304,41 +319,57 @@ void setup() {
   connectWifi();
   ArduinoOTA.setHostname("air-mouse");
   ArduinoOTA.begin();
+  lastSampleUs = micros();
 }
 
 void loop() {
   checkSerialConfig();
+  if (WiFi.status() == WL_CONNECTED) {
+    ArduinoOTA.handle();
+  }
+
+  unsigned long nowUs = micros();
+  unsigned long dtUs = nowUs - lastSampleUs;
+  if (dtUs < LOOP_INTERVAL_US) {
+    yield();
+    return;
+  }
+  lastSampleUs = nowUs;
+
   int16_t rawX, rawY, rawZ;
   readRawGyro(rawX, rawY, rawZ);
 
-  // Convert to deg/s (default sensitivity = 131 LSB/(deg/s))
-  float gx = (rawX - gyroXOffset) / 131.0;
-  float gz = (rawZ - gyroZOffset) / 131.0;
-
-  // Apply deadzone
-  if (abs(gx) < DEADZONE) gx = 0;
-  if (abs(gz) < DEADZONE) gz = 0;
-
-  // Map yaw (Z) to horizontal X, pitch (X) to vertical Y
-  int dx = (int)(-gz * SENSITIVITY);
-  int dy = (int)(-gx * SENSITIVITY);
+  // Convert all 3 gyro axes to centi-deg/s (0.01 deg/s) with zero integer truncation
+  long gxCdps = lroundf(((rawX - gyroXOffset) / 131.0f) * 100.0f);
+  long gyCdps = lroundf(((rawY - gyroYOffset) / 131.0f) * 100.0f);
+  long gzCdps = lroundf(((rawZ - gyroZOffset) / 131.0f) * 100.0f);
 
   int leftBtn = 0, rightBtn = 0;
   updateButton(leftBtn, rightBtn);
 
+  int frozenFlag = freezeCursor ? 1 : 0;
   if (freezeCursor) {
-    dx = 0;
-    dy = 0;
+    gxCdps = 0;
+    gyCdps = 0;
+    gzCdps = 0;
   }
 
-  char packet[32];
-  snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
+  char packet[64];
+  snprintf(
+      packet,
+      sizeof(packet),
+      "AM2,%ld,%ld,%ld,%d,%d,%lu,%d",
+      gxCdps,
+      gyCdps,
+      gzCdps,
+      leftBtn,
+      rightBtn,
+      dtUs,
+      frozenFlag);
 
-  // Dual-mode output: send the exact same 100 Hz packet over both USB Serial and Wi-Fi UDP
-  // so calibration, deadzone, and cursor speed are 100% identical in both modes.
+  // Dual-mode output: send the exact same 125 Hz high-precision packet over USB Serial and Wi-Fi UDP
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
-    ArduinoOTA.handle();
     if (!wifiAnnounced) {
       wifiAnnounced = true;
       WiFi.setSleepMode(WIFI_NONE_SLEEP);
@@ -351,6 +382,4 @@ void loop() {
   } else {
     wifiAnnounced = false;
   }
-
-  delay(10); // 100 Hz identical rate for USB Serial and Wi-Fi UDP
 }
