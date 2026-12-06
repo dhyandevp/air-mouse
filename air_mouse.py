@@ -849,122 +849,48 @@ def open_url(parent: Gtk.Window, url: str) -> None:
     Gtk.UriLauncher(uri=url).launch(parent, None, None)
 
 
-def send_wifi_config_serial(
-    port: str, ssid: str, pwd: str, pc_ip: str, static_ip: str, udp_port: str
-) -> tuple[bool, str]:
-    """Push SET_WIFI credentials directly to an ESP8266 connected over USB Serial."""
-    fd = -1
-    try:
-        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
-        attrs = termios.tcgetattr(fd)
-        attrs[0] = 0
-        attrs[1] = 0
-        attrs[2] = (termios.CS8 | termios.CREAD | termios.CLOCAL) & ~termios.HUPCL
-        attrs[3] = 0
-        attrs[4] = termios.B115200
-        attrs[5] = termios.B115200
-        attrs[6][termios.VMIN] = 0
-        attrs[6][termios.VTIME] = 0
-        termios.tcsetattr(fd, termios.TCSANOW, attrs)
-        termios.tcflush(fd, termios.TCIFLUSH)
-
-        cmd = f"SET_WIFI:{ssid}|{pwd}|{pc_ip}|{static_ip}|{udp_port}\n".encode("utf-8")
-        os.write(fd, cmd)
-
-        buf = bytearray()
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            r, _, _ = select.select([fd], [], [], 0.15)
-            if not r:
-                continue
-            try:
-                chunk = os.read(fd, 512)
-            except BlockingIOError:
-                continue
-            if chunk:
-                buf.extend(chunk)
-                text = buf.decode(errors="ignore")
-                if "WIFI_CFG_SAVED" in text:
-                    return True, f"Wi-Fi saved to NodeMCU ({port})!"
-        return True, f"Sent Wi-Fi config to {port}. Reconnecting..."
-    except OSError as exc:
-        return False, f"USB write failed: {exc}"
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
 class WifiSetupWindow(Adw.Window):
-    """Production Wi-Fi setup wizard: provision ESP8266 over USB or open Web Flasher."""
+    """Minimal Wi-Fi setup dialog: saves ESP8266 IP and links to the Web Flasher."""
 
-    def __init__(self, parent: Adw.ApplicationWindow, on_complete=None) -> None:
+    def __init__(self, parent: "AirMouseWindow", on_complete=None) -> None:
         super().__init__(transient_for=parent, modal=True, title="Wi-Fi Setup")
-        self.set_default_size(440, 540)
+        self.set_default_size(420, 360)
         self.set_resizable(False)
+        self.parent_win = parent
         self.on_complete = on_complete
 
         pc_ip = detect_local_ip()
-        parts = pc_ip.split(".")
-        prefix = ".".join(parts[:3]) if len(parts) == 4 else "192.168.1"
 
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(Adw.HeaderBar())
 
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        content.set_margin_top(14)
-        content.set_margin_bottom(14)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        content.set_margin_top(16)
+        content.set_margin_bottom(16)
         content.set_margin_start(16)
         content.set_margin_end(16)
 
         group = Adw.PreferencesGroup(
-            title="ESP8266 Wi-Fi Setup",
-            description="Flash firmware via the Web Flasher or save Wi-Fi directly to your NodeMCU over USB.",
+            title="ESP8266 Wi-Fi Connection",
+            description="Flash firmware & Wi-Fi on the Web Flasher, then enter your ESP8266 IP address.",
         )
 
-        self.ssid_row = Adw.EntryRow(title="Wi-Fi SSID (2.4 GHz)")
-        self.pass_row = Adw.PasswordEntryRow(title="Wi-Fi Password")
-        self.pc_ip_row = Adw.EntryRow(title="PC IP Address (Detected)")
-        self.pc_ip_row.set_text(pc_ip)
-        self.static_ip_row = Adw.EntryRow(title="ESP8266 Static IP")
-        self.static_ip_row.set_text(f"{prefix}.29")
-        self.port_row = Adw.EntryRow(title="UDP Port")
-        self.port_row.set_text(str(DEFAULT_PORT))
+        pc_row = Adw.ActionRow(
+            title="Your PC IP (for Web Flasher)",
+            subtitle=f"{pc_ip}:{parent.port}",
+        )
+        group.add(pc_row)
 
-        for row in (
-            self.ssid_row,
-            self.pass_row,
-            self.pc_ip_row,
-            self.static_ip_row,
-            self.port_row,
-        ):
-            group.add(row)
+        self.esp_ip_row = Adw.EntryRow(title="ESP8266 IP Address")
+        self.esp_ip_row.set_text(parent.config.get("allowed_ip", ""))
+        group.add(self.esp_ip_row)
         content.append(group)
-
-        self.status_label = Gtk.Label(
-            label="Use Web Flasher for first-time setup, or save Wi-Fi via USB.",
-            wrap=True,
-            justify=Gtk.Justification.CENTER,
-        )
-        self.status_label.add_css_class("dim-label")
-        content.append(self.status_label)
-
-        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        btn_box.set_homogeneous(True)
-
-        self.save_usb_btn = Gtk.Button(label="Save Wi-Fi (USB)")
-        self.save_usb_btn.connect("clicked", self._on_save_usb_clicked)
 
         flasher_btn = Gtk.Button(label="Open Web Flasher")
         flasher_btn.connect("clicked", lambda _b: open_url(self, WEB_FLASHER_URL))
+        content.append(flasher_btn)
 
-        btn_box.append(self.save_usb_btn)
-        btn_box.append(flasher_btn)
-        content.append(btn_box)
-
-        done_btn = Gtk.Button(label="Continue in Wi-Fi Mode")
+        done_btn = Gtk.Button(label="Save & Continue in Wi-Fi Mode")
         done_btn.add_css_class("suggested-action")
         done_btn.connect("clicked", self._on_done_clicked)
         content.append(done_btn)
@@ -978,41 +904,14 @@ class WifiSetupWindow(Adw.Window):
         self.set_content(toolbar_view)
 
     def _on_done_clicked(self, _btn: Gtk.Button) -> None:
+        esp_ip = self.esp_ip_row.get_text().strip()
+        with self.parent_win.lock:
+            self.parent_win.config["allowed_ip"] = esp_ip
+            save_config(self.parent_win.config)
+        self.parent_win.esp_ip_row.set_text(esp_ip)
         if self.on_complete is not None:
             self.on_complete()
         self.close()
-
-    def _on_save_usb_clicked(self, _btn: Gtk.Button) -> None:
-        ssid = self.ssid_row.get_text().strip()
-        pwd = self.pass_row.get_text()
-        pc_ip = self.pc_ip_row.get_text().strip() or detect_local_ip()
-        static_ip = self.static_ip_row.get_text().strip() or "192.168.1.29"
-        udp_port = self.port_row.get_text().strip() or str(DEFAULT_PORT)
-
-        if not ssid:
-            self.status_label.set_text("Please enter your 2.4 GHz Wi-Fi SSID first.")
-            return
-
-        port = find_serial_port()
-        if not port:
-            self.status_label.set_text(
-                "No USB device found. Connect NodeMCU via USB or click Open Web Flasher."
-            )
-            return
-
-        self.save_usb_btn.set_sensitive(False)
-        self.status_label.set_text(f"Sending Wi-Fi config to {port}...")
-
-        def worker() -> None:
-            ok, msg = send_wifi_config_serial(port, ssid, pwd, pc_ip, static_ip, udp_port)
-            GLib.idle_add(self._on_usb_save_done, ok, msg)
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _on_usb_save_done(self, _ok: bool, msg: str) -> bool:
-        self.save_usb_btn.set_sensitive(True)
-        self.status_label.set_text(msg)
-        return False
 
 
 def find_app_icon_path() -> str | None:
