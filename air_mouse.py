@@ -648,8 +648,8 @@ class BalloonCalibrationWindow(Adw.Window):
         return True
 
     def _on_draw(self, _area, cr: cairo.Context, width: int, height: int) -> None:
-        # Arena background
-        cr.set_source_rgb(0.09, 0.10, 0.13)
+        # Arena background (deep forest matching app logo)
+        cr.set_source_rgb(0.095, 0.133, 0.114)
         cr.rectangle(0, 0, width, height)
         cr.fill()
 
@@ -741,7 +741,7 @@ class BalloonCalibrationWindow(Adw.Window):
             cr.set_line_width(2.5)
             cr.arc(px, py, 14, 0, 2 * math.pi)
             cr.stroke()
-            cr.set_source_rgba(0.35, 0.85, 1.0, 1.0)
+            cr.set_source_rgba(0.95, 0.72, 0.19, 1.0)
             cr.arc(px, py, 5, 0, 2 * math.pi)
             cr.fill()
 
@@ -894,6 +894,55 @@ class WifiSetupWindow(Adw.Window):
             self.status_label.set_text(f"Saved to {f.get_path()}")
 
 
+def find_app_icon_path() -> str | None:
+    candidates = [
+        Path("/app/share/icons/hicolor/128x128/apps/dev.dhyandev.AirMouse.png"),
+        Path(__file__).resolve().parent / "flatpak" / "icons" / "128x128.png",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
+
+
+APP_CSS = """
+window, .background {
+    background-color: #18221d;
+    color: #faf7f0;
+}
+headerbar {
+    background-color: #141d18;
+    border-bottom: 1px solid #2a3a31;
+}
+.boxed-list, list.boxed-list > row {
+    background-color: #212f28;
+    border-color: #2f4037;
+}
+button.suggested-action {
+    background-color: #f2b830;
+    color: #18201b;
+    font-weight: 700;
+}
+button.suggested-action:hover {
+    background-color: #f6c652;
+}
+button.destructive-action {
+    background-color: #b8443e;
+    color: #faf7f0;
+    font-weight: 600;
+}
+switch:checked {
+    background-color: #546e42;
+}
+scale highlight {
+    background-color: #f2b830;
+}
+scale slider {
+    background-color: #faf7f0;
+}
+"""
+
+
 class AirMouseWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, port: int) -> None:
         super().__init__(application=app, title="Air Mouse")
@@ -922,6 +971,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
     def _build_ui(self) -> None:
         toolbar_view = Adw.ToolbarView()
         header = Adw.HeaderBar()
+        icon_path = find_app_icon_path()
+        if icon_path:
+            hdr_icon = Gtk.Image.new_from_file(icon_path)
+            hdr_icon.set_pixel_size(22)
+            header.pack_start(hdr_icon)
         toolbar_view.add_top_bar(header)
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1090,6 +1144,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
         setup_box.set_margin_start(24)
         setup_box.set_margin_end(24)
         setup_box.set_valign(Gtk.Align.CENTER)
+
+        if icon_path:
+            logo_img = Gtk.Image.new_from_file(icon_path)
+            logo_img.set_pixel_size(72)
+            setup_box.append(logo_img)
 
         welcome_title = Gtk.Label(label="Welcome to Air Mouse")
         welcome_title.add_css_class("title-1")
@@ -1638,6 +1697,16 @@ class AirMouseApp(Adw.Application):
         super().__init__(application_id="dev.dhyandev.AirMouse")
         self.port = port
         self.win: AirMouseWindow | None = None
+
+    def do_startup(self) -> None:
+        Adw.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(APP_CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
 
     def do_activate(self) -> None:
         if self.win is None:
