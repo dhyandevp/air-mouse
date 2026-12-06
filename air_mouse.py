@@ -317,7 +317,7 @@ class OneEuroFilter:
             self.dx_prev = 0.0
             return x
 
-        dt = max(1e-4, min(0.1, t - self.t_prev))
+        dt = max(0.004, min(0.1, t - self.t_prev))
         self.t_prev = t
 
         edx = (x - self.x_prev) / dt
@@ -355,57 +355,6 @@ def drain_udp_socket(sock: socket.socket) -> None:
             sock.settimeout(prev_timeout)
         except OSError:
             pass
-
-
-def recv_udp_burst(
-    sock: socket.socket,
-    allowed_ip: str,
-    prev_left: int,
-    prev_right: int,
-) -> tuple[int, int, int, int, str] | None:
-    """Wait for a UDP packet, then coalesce any queued burst without losing button edges."""
-    while True:
-        data, addr = sock.recvfrom(1024)
-        if allowed_ip and addr[0] != allowed_ip:
-            continue
-        try:
-            dx, dy, left, right = map(int, data.decode().strip().split(","))
-            break
-        except ValueError:
-            continue
-
-    source_ip = addr[0]
-    if left != prev_left or right != prev_right:
-        return dx, dy, left, right, source_ip
-
-    prev_timeout = sock.gettimeout()
-    try:
-        sock.setblocking(False)
-        for _ in range(32):
-            try:
-                more_data, more_addr = sock.recvfrom(1024)
-            except BlockingIOError:
-                break
-            if allowed_ip and more_addr[0] != allowed_ip:
-                continue
-            try:
-                mdx, mdy, mleft, mright = map(int, more_data.decode().strip().split(","))
-            except ValueError:
-                continue
-            dx += mdx
-            dy += mdy
-            left = mleft
-            right = mright
-            source_ip = more_addr[0]
-            if left != prev_left or right != prev_right:
-                break
-    finally:
-        try:
-            sock.settimeout(prev_timeout)
-        except OSError:
-            pass
-
-    return dx, dy, left, right, source_ip
 
 
 def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float, float]:
@@ -872,7 +821,7 @@ class WifiSetupWindow(Adw.Window):
 
         group = Adw.PreferencesGroup(
             title="ESP8266 Wi-Fi Connection",
-            description="Flash firmware & Wi-Fi on the Web Flasher, then enter your ESP8266 IP address.",
+            description="Flash firmware and Wi-Fi on the Web Flasher, then enter your ESP8266 IP address.",
         )
 
         pc_row = Adw.ActionRow(
@@ -1630,10 +1579,8 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 dx, dy, left, right = pkt
                 source_label = self.serial_reader.port
             elif self.sock is not None:
-                with self.lock:
-                    allowed = self.config.get("allowed_ip", "")
                 try:
-                    burst = recv_udp_burst(self.sock, allowed, prev_left, prev_right)
+                    data, addr = self.sock.recvfrom(1024)
                 except socket.timeout:
                     filter_x.reset()
                     filter_y.reset()
@@ -1642,9 +1589,15 @@ class AirMouseWindow(Adw.ApplicationWindow):
                     continue
                 except OSError:
                     break
-                if burst is None:
+                with self.lock:
+                    allowed = self.config.get("allowed_ip", "")
+                if allowed and addr[0] != allowed:
                     continue
-                dx, dy, left, right, source_label = burst
+                try:
+                    dx, dy, left, right = map(int, data.decode().strip().split(","))
+                except ValueError:
+                    continue
+                source_label = addr[0]
             else:
                 break
 
