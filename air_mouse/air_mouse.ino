@@ -17,9 +17,6 @@ struct WifiConfig {
 
 WifiConfig wifiCfg;
 bool wifiAnnounced = false;
-int prevLeftUdp = 0;
-int prevRightUdp = 0;
-unsigned long lastUdpHeartbeat = 0;
 
 // --- Hardware & Tuning ---
 
@@ -333,8 +330,8 @@ void loop() {
   char packet[32];
   snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
 
-  // Dual-mode output: always stream over USB Serial (115200);
-  // over Wi-Fi UDP send immediately on move/click + 250ms idle heartbeat to avoid packet queue lag
+  // Dual-mode output: stream every frame (~125 Hz) over both USB Serial and Wi-Fi UDP
+  // so calibration resting stats and One Euro Filter see identical timing in both modes.
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiAnnounced) {
@@ -342,16 +339,9 @@ void loop() {
       Serial.print("WIFI_CONNECTED_IP:");
       Serial.println(WiFi.localIP());
     }
-    unsigned long nowMs = millis();
-    bool active = (dx != 0 || dy != 0 || leftBtn != 0 || rightBtn != 0 || leftBtn != prevLeftUdp || rightBtn != prevRightUdp);
-    if (active || (nowMs - lastUdpHeartbeat) >= 250) {
-      udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
-      udp.write(packet);
-      udp.endPacket();
-      prevLeftUdp = leftBtn;
-      prevRightUdp = rightBtn;
-      lastUdpHeartbeat = nowMs;
-    }
+    udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
+    udp.write(packet);
+    udp.endPacket();
   } else {
     wifiAnnounced = false;
   }

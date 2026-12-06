@@ -328,6 +328,30 @@ class OneEuroFilter:
         self.dx_prev = dx
         return x_filtered
 
+    def reset(self) -> None:
+        self.x_prev = None
+        self.dx_prev = 0.0
+        self.t_prev = None
+
+
+def drain_udp_socket(sock: socket.socket) -> None:
+    """Flush any stale queued UDP datagrams without blocking."""
+    prev_timeout = sock.gettimeout()
+    try:
+        sock.setblocking(False)
+        for _ in range(256):
+            try:
+                sock.recvfrom(1024)
+            except BlockingIOError:
+                break
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.settimeout(prev_timeout)
+        except OSError:
+            pass
+
 
 def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float, float]:
     """Compute outlier-resistant trimmed mean offsets and tremor deadzone."""
@@ -508,9 +532,9 @@ class BalloonCalibrationWindow(Adw.Window):
 
             adj_dx = dx - self.offset_x
             adj_dy = dy - self.offset_y
-            if abs(adj_dx) <= min(0.5, self.deadzone):
+            if abs(adj_dx) <= self.deadzone:
                 adj_dx = 0.0
-            if abs(adj_dy) <= min(0.5, self.deadzone):
+            if abs(adj_dy) <= self.deadzone:
                 adj_dy = 0.0
 
             self.raw_travel_dx += adj_dx
@@ -1317,6 +1341,9 @@ class AirMouseWindow(Adw.ApplicationWindow):
             speed = self.config["speed"]
             already_running = self.running
 
+        if already_running and self.sock is not None:
+            drain_udp_socket(self.sock)
+
         win = BalloonCalibrationWindow(self, speed, self._on_balloon_calibration_done)
         self.cal_window = win
         win.connect("close-request", self._on_cal_window_closed)
@@ -1349,8 +1376,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 reader = SerialPacketReader(dev)
             else:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
                 sock.bind((UDP_IP, self.port))
                 sock.settimeout(0.15)
+                drain_udp_socket(sock)
         except OSError as exc:
             if sock is not None:
                 sock.close()
@@ -1368,8 +1397,12 @@ class AirMouseWindow(Adw.ApplicationWindow):
                     dx, dy, left, right = pkt
                 else:
                     try:
-                        data, _ = sock.recvfrom(1024)
+                        data, addr = sock.recvfrom(1024)
                     except socket.timeout:
+                        continue
+                    with self.lock:
+                        allowed = self.config.get("allowed_ip", "")
+                    if allowed and addr[0] != allowed:
                         continue
                     try:
                         dx, dy, left, right = map(int, data.decode().strip().split(","))
@@ -1502,8 +1535,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
         else:
             try:
                 self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
                 self.sock.bind((UDP_IP, self.port))
                 self.sock.settimeout(0.2)
+                drain_udp_socket(self.sock)
             except OSError as exc:
                 self.mouse.close()
                 self.mouse = None
@@ -1581,6 +1616,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 try:
                     data, addr = self.sock.recvfrom(1024)
                 except socket.timeout:
+                    filter_x.reset()
+                    filter_y.reset()
+                    accum_x = 0.0
+                    accum_y = 0.0
                     continue
                 except OSError:
                     break
