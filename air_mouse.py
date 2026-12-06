@@ -1595,6 +1595,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
             and not self.manual_stopped
             and self.cal_window is None
             and not self._cal_thread_active
+            and not getattr(self, "_rezero_thread_active", False)
             and self.root_stack.get_visible_child_name() == "main"
         ):
             port = find_serial_port()
@@ -1727,10 +1728,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
             already_running = self.running
 
         if already_running:
-            if self.sock is not None:
-                drain_udp_socket(self.sock)
-            if self.serial_reader is not None:
-                self.serial_reader.drain()
+            self._pending_cal_drain = True
 
         win = BalloonCalibrationWindow(self, speed, self._on_calibration_done)
         self.cal_window = win
@@ -1836,6 +1834,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
     def _on_rezero_clicked(self, _btn: Gtk.Button) -> None:
         self.rezero_button.set_sensitive(False)
+        self._rezero_thread_active = True
         self.cal_row.set_subtitle("Hold Air Mouse still... re-zeroing drift (1.5s)")
         threading.Thread(target=self._rezero_worker, daemon=True).start()
 
@@ -1843,51 +1842,54 @@ class AirMouseWindow(Adw.ApplicationWindow):
         samples: list[tuple[float, float, float]] = []
         is_v2_ref = [True]
         end_t = time.monotonic() + 1.5
-        if self.running:
-            with self.lock:
-                self._rezero_samples = samples
-                self._rezero_is_v2 = is_v2_ref
-                self._rezero_active = True
-            while time.monotonic() < end_t:
-                time.sleep(0.05)
-            with self.lock:
-                self._rezero_active = False
-        else:
-            mode = self.config["mode"]
-            sock = None
-            reader = None
-            try:
-                if mode == "usb":
-                    dev = find_serial_port()
-                    if dev:
-                        reader = SerialPacketReader(dev)
-                else:
-                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                    sock.bind((UDP_IP, self.port))
-                    sock.settimeout(0.15)
-
-                while time.monotonic() < end_t and (sock is not None or reader is not None):
-                    if reader is not None:
-                        raw_line = reader.read_line(timeout=0.15)
-                        if raw_line is None:
-                            continue
+        try:
+            if self.running:
+                with self.lock:
+                    self._rezero_samples = samples
+                    self._rezero_is_v2 = is_v2_ref
+                    self._rezero_active = True
+                while time.monotonic() < end_t:
+                    time.sleep(0.05)
+                with self.lock:
+                    self._rezero_active = False
+            else:
+                mode = self.config["mode"]
+                sock = None
+                reader = None
+                try:
+                    if mode == "usb":
+                        dev = find_serial_port()
+                        if dev:
+                            reader = SerialPacketReader(dev)
                     else:
-                        try:
-                            data, _ = sock.recvfrom(1024)
-                        except socket.timeout:
-                            continue
-                        raw_line = data.strip()
-                    pkt = parse_packet_line(raw_line)
-                    if pkt is not None and not pkt.frozen:
-                        is_v2_ref[0] = pkt.is_v2
-                        samples.append((pkt.gx, pkt.gy, pkt.gz))
-            except OSError:
-                pass
-            finally:
-                if sock is not None:
-                    sock.close()
-                if reader is not None:
-                    reader.close()
+                        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        sock.bind((UDP_IP, self.port))
+                        sock.settimeout(0.15)
+
+                    while time.monotonic() < end_t and (sock is not None or reader is not None):
+                        if reader is not None:
+                            raw_line = reader.read_line(timeout=0.15)
+                            if raw_line is None:
+                                continue
+                        else:
+                            try:
+                                data, _ = sock.recvfrom(1024)
+                            except socket.timeout:
+                                continue
+                            raw_line = data.strip()
+                        pkt = parse_packet_line(raw_line)
+                        if pkt is not None and not pkt.frozen:
+                            is_v2_ref[0] = pkt.is_v2
+                            samples.append((pkt.gx, pkt.gy, pkt.gz))
+                except OSError:
+                    pass
+                finally:
+                    if sock is not None:
+                        sock.close()
+                    if reader is not None:
+                        reader.close()
+        finally:
+            self._rezero_thread_active = False
 
         GLib.idle_add(self._finish_rezero, samples, is_v2_ref[0])
 
@@ -1997,13 +1999,13 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 self.sock.close()
             except OSError:
                 pass
-            self.sock = None
         if self.serial_reader is not None:
             self.serial_reader.close()
-            self.serial_reader = None
         if self.receiver_thread is not None:
             self.receiver_thread.join(timeout=1.0)
             self.receiver_thread = None
+        self.sock = None
+        self.serial_reader = None
         if self.mouse is not None:
             self.mouse.close()
             self.mouse = None
@@ -2020,8 +2022,12 @@ class AirMouseWindow(Adw.ApplicationWindow):
         cached_ver = -1
         cfg: dict = {}
         allowed = ""
+        stop_evt = self.stop_event
+        reader = self.serial_reader
+        sock = self.sock
+        mouse = self.mouse
 
-        while self.stop_event is not None and not self.stop_event.is_set():
+        while stop_evt is not None and not stop_evt.is_set():
             if self._cfg_version != cached_ver:
                 with self.lock:
                     cached_ver = self._cfg_version
@@ -2037,19 +2043,26 @@ class AirMouseWindow(Adw.ApplicationWindow):
                         "invert_y": self.config.get("invert_y", False),
                     }
 
-            if self.serial_reader is not None:
+            if getattr(self, "_pending_cal_drain", False):
+                self._pending_cal_drain = False
+                if sock is not None:
+                    drain_udp_socket(sock)
+                if reader is not None:
+                    reader.drain()
+
+            if reader is not None:
                 try:
-                    raw_line = self.serial_reader.read_line(timeout=0.05)
+                    raw_line = reader.read_line(timeout=0.05)
                 except OSError:
-                    if self.stop_event is not None and not self.stop_event.is_set():
+                    if not stop_evt.is_set():
                         GLib.idle_add(self._on_usb_disconnected)
                     break
                 if raw_line is None:
                     continue
-                source_label = self.serial_reader.port
-            elif self.sock is not None:
+                source_label = reader.port
+            elif sock is not None:
                 try:
-                    data, addr = self.sock.recvfrom(1024)
+                    data, addr = sock.recvfrom(1024)
                 except socket.timeout:
                     tracker.reset()
                     continue
@@ -2065,12 +2078,12 @@ class AirMouseWindow(Adw.ApplicationWindow):
             now = time.monotonic()
             cal_win = self.cal_window
             if cal_win is not None and not cal_win.closed:
-                if self.mouse is not None:
+                if mouse is not None:
                     if prev_left:
-                        self.mouse.set_button(BTN_LEFT, False)
+                        mouse.set_button(BTN_LEFT, False)
                         prev_left = 0
                     if prev_right:
-                        self.mouse.set_button(BTN_RIGHT, False)
+                        mouse.set_button(BTN_RIGHT, False)
                         prev_right = 0
                 cal_win.feed_line(raw_line, now)
                 continue
@@ -2090,16 +2103,16 @@ class AirMouseWindow(Adw.ApplicationWindow):
             move_x, move_y, left, right, vel_x, vel_y = tracker.process(pkt, now, cfg)
             btn_changed = (left != prev_left) or (right != prev_right)
 
-            if self.mouse is not None:
+            if mouse is not None:
                 if move_x != 0 or move_y != 0:
-                    self.mouse.move(move_x, move_y)
+                    mouse.move(move_x, move_y)
 
                 if left != prev_left:
-                    self.mouse.set_button(BTN_LEFT, left == 1)
+                    mouse.set_button(BTN_LEFT, left == 1)
                     prev_left = left
 
                 if right != prev_right:
-                    self.mouse.set_button(BTN_RIGHT, right == 1)
+                    mouse.set_button(BTN_RIGHT, right == 1)
                     prev_right = right
 
             if btn_changed or (now - self.last_ui_update >= 0.15):
