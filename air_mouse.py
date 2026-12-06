@@ -1,11 +1,14 @@
 import argparse
 import ctypes
 import fcntl
+import glob
 import json
 import math
 import os
+import select
 import socket
 import struct
+import termios
 import threading
 import time
 from pathlib import Path
@@ -130,6 +133,62 @@ class UInputMouse:
             self.fd = -1
 
 
+def find_serial_port() -> str | None:
+    ports = sorted(glob.glob("/dev/ttyUSB*") + glob.glob("/dev/ttyACM*"))
+    return ports[0] if ports else None
+
+
+class SerialPacketReader:
+    """Zero-dependency 115200 8N1 USB Serial reader using termios + select."""
+
+    def __init__(self, port: str) -> None:
+        self.port = port
+        self.fd = os.open(port, os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = 0  # iflag: raw
+            attrs[1] = 0  # oflag: raw
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0  # lflag: non-canonical, no echo
+            attrs[4] = termios.B115200
+            attrs[5] = termios.B115200
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+            termios.tcflush(self.fd, termios.TCIFLUSH)
+        except Exception:
+            os.close(self.fd)
+            raise
+        self._buf = bytearray()
+
+    def read_packet(self, timeout: float = 0.2) -> tuple[int, int, int, int] | None:
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                line = self._buf[:nl].decode(errors="ignore").strip()
+                del self._buf[: nl + 1]
+                try:
+                    dx, dy, left, right = map(int, line.split(","))
+                    return dx, dy, left, right
+                except ValueError:
+                    continue
+            r, _, _ = select.select([self.fd], [], [], timeout)
+            if not r:
+                return None
+            chunk = os.read(self.fd, 512)
+            if not chunk:
+                return None
+            self._buf.extend(chunk)
+
+    def close(self) -> None:
+        if self.fd >= 0:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = -1
+
+
 def default_config() -> dict:
     return {
         "offset_x": 0.0,
@@ -137,6 +196,7 @@ def default_config() -> dict:
         "deadzone": 0.5,
         "speed": DEFAULT_SPEED,
         "smoothing": DEFAULT_SMOOTHING,
+        "mode": "wifi",
         "x_axis": 0,
         "x_sign": 1,
         "y_axis": 1,
@@ -153,6 +213,8 @@ def load_config() -> dict:
             for key in ("offset_x", "offset_y", "deadzone", "speed", "smoothing"):
                 if key in data and isinstance(data[key], (int, float)):
                     config[key] = float(data[key])
+            if data.get("mode") in ("wifi", "usb"):
+                config["mode"] = data["mode"]
             for key in ("x_axis", "y_axis"):
                 if key in data and data[key] in (0, 1):
                     config[key] = int(data[key])
@@ -176,15 +238,20 @@ def is_autostart_enabled() -> bool:
 
 def set_autostart_enabled(enabled: bool) -> None:
     if enabled:
+        exec_cmd = (
+            "flatpak run dev.dhyandev.AirMouse"
+            if Path("/.flatpak-info").exists()
+            else str(LAUNCHER_PATH)
+        )
         AUTOSTART_PATH.parent.mkdir(parents=True, exist_ok=True)
         AUTOSTART_PATH.write_text(
             "[Desktop Entry]\n"
             "Version=1.0\n"
             "Type=Application\n"
             "Name=Air Mouse\n"
-            "Comment=UDP Air Mouse receiver\n"
-            f"Exec={LAUNCHER_PATH}\n"
-            "Icon=input-mouse\n"
+            "Comment=Wi-Fi & USB Air Mouse receiver\n"
+            f"Exec={exec_cmd}\n"
+            "Icon=dev.dhyandev.AirMouse\n"
             "Terminal=false\n"
             "X-GNOME-Autostart-enabled=true\n",
             encoding="utf-8",
@@ -649,6 +716,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.stop_event: threading.Event | None = None
         self.receiver_thread: threading.Thread | None = None
         self.sock: socket.socket | None = None
+        self.serial_reader: SerialPacketReader | None = None
         self.mouse: UInputMouse | None = None
 
         self.cal_window: BalloonCalibrationWindow | None = None
@@ -670,9 +738,17 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
         # Receiver & Start/Stop group
         receiver_group = Adw.PreferencesGroup(title="Receiver")
+        self.mode_row = Adw.ComboRow(
+            title="Connection Mode",
+            model=Gtk.StringList.new(["Wi-Fi (UDP :4210)", "USB Serial (115200)"]),
+        )
+        self.mode_row.set_selected(1 if self.config["mode"] == "usb" else 0)
+        self.mode_row.connect("notify::selected", self._on_mode_changed)
+        receiver_group.add(self.mode_row)
+
         self.status_row = Adw.ActionRow(
             title="Stopped",
-            subtitle=f"Ready to listen on UDP port {self.port}",
+            subtitle=self._ready_subtitle(),
         )
         receiver_group.add(self.status_row)
 
@@ -814,6 +890,24 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 f"X={xs}{ax_names[self.config['x_axis']]}, Y={ys}{ax_names[self.config['y_axis']]}"
             )
 
+    def _ready_subtitle(self) -> str:
+        if self.config["mode"] == "usb":
+            port = find_serial_port()
+            return f"USB Serial ready ({port})" if port else "Plug in ESP8266 via USB"
+        return f"Ready to listen on UDP port {self.port}"
+
+    def _on_mode_changed(self, combo: Adw.ComboRow, _pspec) -> None:
+        new_mode = "usb" if combo.get_selected() == 1 else "wifi"
+        was_running = self.running
+        if was_running:
+            self._stop_receiver()
+        with self.lock:
+            self.config["mode"] = new_mode
+            save_config(self.config)
+        self.status_row.set_subtitle(self._ready_subtitle())
+        if was_running:
+            self._start_receiver()
+
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
         self._start_receiver()
 
@@ -883,30 +977,52 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.cal_row.set_subtitle(self._format_cal_subtitle())
 
     def _calibrate_standalone_loop(self) -> None:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        mode = self.config["mode"]
+        sock = None
+        reader = None
         try:
-            sock.bind((UDP_IP, self.port))
-            sock.settimeout(0.15)
+            if mode == "usb":
+                dev = find_serial_port()
+                if not dev:
+                    GLib.idle_add(self._set_cal_error, "No USB serial device found (/dev/ttyUSB* or /dev/ttyACM*)")
+                    return
+                reader = SerialPacketReader(dev)
+            else:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.bind((UDP_IP, self.port))
+                sock.settimeout(0.15)
         except OSError as exc:
-            sock.close()
-            GLib.idle_add(self._set_cal_error, f"Port {self.port} busy: {exc}")
+            if sock is not None:
+                sock.close()
+            if reader is not None:
+                reader.close()
+            GLib.idle_add(self._set_cal_error, f"Connection error: {exc}")
             return
 
         try:
             while self.cal_window is not None and not self.cal_window.closed:
-                try:
-                    data, _ = sock.recvfrom(1024)
-                except socket.timeout:
-                    continue
-                try:
-                    dx, dy, left, right = map(int, data.decode().strip().split(","))
-                except ValueError:
-                    continue
+                if reader is not None:
+                    pkt = reader.read_packet(timeout=0.15)
+                    if pkt is None:
+                        continue
+                    dx, dy, left, right = pkt
+                else:
+                    try:
+                        data, _ = sock.recvfrom(1024)
+                    except socket.timeout:
+                        continue
+                    try:
+                        dx, dy, left, right = map(int, data.decode().strip().split(","))
+                    except ValueError:
+                        continue
                 win = self.cal_window
                 if win is not None:
                     win.feed_packet(dx, dy, 1 if (left or right) else 0)
         finally:
-            sock.close()
+            if sock is not None:
+                sock.close()
+            if reader is not None:
+                reader.close()
 
     def _set_cal_error(self, msg: str) -> bool:
         win = self.cal_window
@@ -931,24 +1047,41 @@ class AirMouseWindow(Adw.ApplicationWindow):
             with self.lock:
                 self._rezero_active = False
         else:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            mode = self.config["mode"]
+            sock = None
+            reader = None
             try:
-                sock.bind((UDP_IP, self.port))
-                sock.settimeout(0.15)
-                while time.monotonic() < end_t:
-                    try:
-                        data, _ = sock.recvfrom(1024)
-                    except socket.timeout:
-                        continue
-                    try:
-                        dx, dy, _, _ = map(int, data.decode().strip().split(","))
-                        samples.append((dx, dy))
-                    except ValueError:
-                        continue
+                if mode == "usb":
+                    dev = find_serial_port()
+                    if dev:
+                        reader = SerialPacketReader(dev)
+                else:
+                    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    sock.bind((UDP_IP, self.port))
+                    sock.settimeout(0.15)
+
+                while time.monotonic() < end_t and (sock is not None or reader is not None):
+                    if reader is not None:
+                        pkt = reader.read_packet(timeout=0.15)
+                        if pkt is not None:
+                            samples.append((pkt[0], pkt[1]))
+                    else:
+                        try:
+                            data, _ = sock.recvfrom(1024)
+                        except socket.timeout:
+                            continue
+                        try:
+                            dx, dy, _, _ = map(int, data.decode().strip().split(","))
+                            samples.append((dx, dy))
+                        except ValueError:
+                            continue
             except OSError:
                 pass
             finally:
-                sock.close()
+                if sock is not None:
+                    sock.close()
+                if reader is not None:
+                    reader.close()
 
         GLib.idle_add(self._finish_rezero, samples)
 
@@ -993,25 +1126,45 @@ class AirMouseWindow(Adw.ApplicationWindow):
             self.status_row.set_subtitle(str(exc))
             return
 
-        try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.sock.bind((UDP_IP, self.port))
-            self.sock.settimeout(0.2)
-        except OSError as exc:
-            self.mouse.close()
-            self.mouse = None
-            if self.sock is not None:
-                self.sock.close()
-                self.sock = None
-            self.status_row.set_title(f"Failed to bind UDP port {self.port}")
-            self.status_row.set_subtitle(str(exc))
-            return
+        mode = self.config["mode"]
+        if mode == "usb":
+            dev = find_serial_port()
+            if not dev:
+                self.mouse.close()
+                self.mouse = None
+                self.status_row.set_title("No USB device found")
+                self.status_row.set_subtitle("Connect NodeMCU via USB (/dev/ttyUSB* or /dev/ttyACM*)")
+                return
+            try:
+                self.serial_reader = SerialPacketReader(dev)
+            except OSError as exc:
+                self.mouse.close()
+                self.mouse = None
+                self.status_row.set_title(f"Failed to open {dev}")
+                self.status_row.set_subtitle(str(exc))
+                return
+            running_title = f"Running via USB ({dev})"
+        else:
+            try:
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.sock.bind((UDP_IP, self.port))
+                self.sock.settimeout(0.2)
+            except OSError as exc:
+                self.mouse.close()
+                self.mouse = None
+                if self.sock is not None:
+                    self.sock.close()
+                    self.sock = None
+                self.status_row.set_title(f"Failed to bind UDP port {self.port}")
+                self.status_row.set_subtitle(str(exc))
+                return
+            running_title = f"Running on UDP port {self.port}"
 
         self.stop_event = threading.Event()
         self.running = True
         self.start_button.set_sensitive(False)
         self.stop_button.set_sensitive(True)
-        self.status_row.set_title(f"Running on UDP port {self.port}")
+        self.status_row.set_title(running_title)
         self.status_row.set_subtitle("Waiting for packets...")
 
         self.receiver_thread = threading.Thread(target=self._receiver_loop, daemon=True)
@@ -1030,6 +1183,9 @@ class AirMouseWindow(Adw.ApplicationWindow):
             except OSError:
                 pass
             self.sock = None
+        if self.serial_reader is not None:
+            self.serial_reader.close()
+            self.serial_reader = None
         if self.receiver_thread is not None:
             self.receiver_thread.join(timeout=1.0)
             self.receiver_thread = None
@@ -1040,7 +1196,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.start_button.set_sensitive(True)
         self.stop_button.set_sensitive(False)
         self.status_row.set_title("Stopped")
-        self.status_row.set_subtitle(f"Ready to listen on UDP port {self.port}")
+        self.status_row.set_subtitle(self._ready_subtitle())
 
     def _receiver_loop(self) -> None:
         prev_left = 0
@@ -1050,18 +1206,30 @@ class AirMouseWindow(Adw.ApplicationWindow):
         filter_x = OneEuroFilter()
         filter_y = OneEuroFilter()
 
-        while self.stop_event is not None and not self.stop_event.is_set() and self.sock is not None:
-            try:
-                data, addr = self.sock.recvfrom(1024)
-            except socket.timeout:
-                continue
-            except OSError:
+        while self.stop_event is not None and not self.stop_event.is_set():
+            if self.serial_reader is not None:
+                try:
+                    pkt = self.serial_reader.read_packet(timeout=0.2)
+                except OSError:
+                    break
+                if pkt is None:
+                    continue
+                dx, dy, left, right = pkt
+                source_label = self.serial_reader.port
+            elif self.sock is not None:
+                try:
+                    data, addr = self.sock.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                try:
+                    dx, dy, left, right = map(int, data.decode().strip().split(","))
+                except ValueError:
+                    continue
+                source_label = addr[0]
+            else:
                 break
-
-            try:
-                dx, dy, left, right = map(int, data.decode().strip().split(","))
-            except ValueError:
-                continue
 
             now = time.monotonic()
             cal_win = self.cal_window
@@ -1138,7 +1306,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 btn_str = f"  |  {'+'.join(btns)}" if btns else ""
                 GLib.idle_add(
                     self._update_status_subtitle,
-                    f"Connected: {addr[0]}  |  dx={dx}, dy={dy}{btn_str}",
+                    f"Connected: {source_label}  |  dx={dx}, dy={dy}{btn_str}",
                 )
 
     def _update_status_subtitle(self, text: str) -> bool:

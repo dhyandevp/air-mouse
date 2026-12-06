@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e3a5f"/>
+      <stop offset="100%" stop-color="#3584e4"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#bg)"/>
+  <!-- Wireless waves -->
+  <path d="M44 30a28 28 0 0 1 40 0" fill="none" stroke="#8ff0a4" stroke-width="5" stroke-linecap="round"/>
+  <path d="M52 40a17 17 0 0 1 24 0" fill="none" stroke="#8ff0a4" stroke-width="5" stroke-linecap="round"/>
+  <!-- Mouse body -->
+  <rect x="44" y="48" width="40" height="58" rx="20" fill="#ffffff"/>
+  <line x1="64" y1="48" x2="64" y2="72" stroke="#1e3a5f" stroke-width="3"/>
+  <rect x="61" y="56" width="6" height="12" rx="3" fill="#3584e4"/>
+</svg>

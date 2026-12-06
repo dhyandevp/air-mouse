@@ -215,12 +215,18 @@ void setup() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
   WiFi.config(localIP, gateway, subnet, dns);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(300);
+
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < 8000) {
+    delay(250);
     Serial.print(".");
   }
-  Serial.print("\nConnected! IP: ");
-  Serial.println(WiFi.localIP());
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("\nWi-Fi Connected! IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nWi-Fi unavailable — running in USB Serial mode.");
+  }
 }
 
 void loop() {
@@ -250,9 +256,13 @@ void loop() {
   char packet[32];
   snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
 
-  udp.beginPacket(PC_IP, UDP_PORT);
-  udp.write(packet);
-  udp.endPacket();
+  // Dual-mode output: always stream over USB Serial (115200) and over Wi-Fi UDP when connected
+  Serial.println(packet);
+  if (WiFi.status() == WL_CONNECTED) {
+    udp.beginPacket(PC_IP, UDP_PORT);
+    udp.write(packet);
+    udp.endPacket();
+  }
 
   delay(8); // ~125 Hz update rate for lower click & cursor latency
 }

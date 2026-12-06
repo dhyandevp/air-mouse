@@ -55,12 +55,28 @@
 
 ---
 
+## 🔌 Connection Modes: Wi-Fi vs USB Serial (Security & Comparison)
+
+Is opening UDP port `4210` safe? **Yes on a trusted home LAN** — the port only listens for `dx,dy,left,right` integers while **Start Air Mouse** is active (closed immediately on **Stop**) and is not exposed to the internet unless you port-forward it on your router. On public/untrusted Wi-Fi, use **USB Serial** instead (zero open network ports).
+
+| Feature | Wi-Fi Mode (UDP `:4210`) | USB Serial Mode (`115200` baud) |
+| :--- | :--- | :--- |
+| **Network Port Open?** | Yes (`UDP 4210` only while running) | **No (zero open ports)** |
+| **Safe on Public Wi-Fi?** | Local LAN recommended | **100% safe everywhere** |
+| **Freedom of Movement** | Full wireless range | Tethered via USB cable |
+| **Setup Required** | `secrets.h` Wi-Fi + PC IP | **Plug & Play** (`/dev/ttyUSB*` / `/dev/ttyACM*`) |
+| **Works Offline?** | Needs router / hotspot | **Yes** |
+| **Hardware Support** | Same ESP8266 firmware | Same ESP8266 firmware |
+
+---
+
 ## 🧭 Architecture
 
 ```mermaid
 flowchart LR
     A["MPU-6050 Gyro\n(20 Hz Hardware DLPF)"] -->|I2C D1/D2| B["ESP8266 NodeMCU\n(125 Hz + Tap/Hold + Freeze)"]
-    B -->|UDP :4210\ndx,dy,left,right| C["air_mouse.py\n(GTK4 + One Euro Filter)"]
+    B -->|Wi-Fi UDP :4210| C["air_mouse.py\n(GTK4 + One Euro Filter)"]
+    B -->|USB Serial 115200| C
     C -->|/dev/uinput| D["Linux Wayland / X11\nVirtual Mouse"]
 ```
 
@@ -106,15 +122,33 @@ flowchart LR
    arduino-cli upload -p /dev/ttyUSB0 --fqbn esp8266:esp8266:nodemcuv2 air_mouse
    ```
 
-### 2. PC Receiver (Linux)
+### 2. PC Receiver (Linux Flatpak — Recommended for All Distros)
 
-Ensure your user has access to `/dev/uinput` (e.g. `input` group) and PyGObject (`Gtk 4.0`, `Adw 1`, `pycairo`) is installed:
+Install the pre-built Flatpak bundle directly (requires `org.gnome.Platform//50`):
+
+```bash
+flatpak install --user dev.dhyandev.AirMouse.flatpak
+flatpak run dev.dhyandev.AirMouse
+```
+
+Or build the `.flatpak` bundle yourself from source:
+
+```bash
+./flatpak/build-flatpak.sh
+```
+
+<details>
+<summary>Alternative: Run directly with Python 3 (no Flatpak)</summary>
+
+Ensure your user has access to `/dev/uinput` (`input` group) and `/dev/ttyUSB0` (`dialout` group), with PyGObject (`Gtk 4.0`, `Adw 1`, `pycairo`) installed:
 
 ```bash
 python3 air_mouse.py
 ```
 
-1. Open **Air Mouse** and click **Start Air Mouse**.
+</details>
+
+1. Open **Air Mouse**, choose **Wi-Fi (UDP :4210)** or **USB Serial (115200)**, and click **Start Air Mouse**.
 2. Click **Calibrate (Pop Balloons)** to zero drift and map directions.
 3. Tune **Speed Multiplier** (recommended `3.00x`) and **Jitter Smoothing** (recommended `5%` with the hardware DLPF enabled).
 

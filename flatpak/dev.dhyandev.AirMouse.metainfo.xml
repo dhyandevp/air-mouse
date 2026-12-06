@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.dhyandev.AirMouse</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Air Mouse</name>
+  <summary>Low-latency Wi-Fi &amp; USB Air Mouse receiver for ESP8266 + MPU-6050</summary>
+  <description>
+    <p>
+      Air Mouse turns an ESP8266 (NodeMCU) and MPU-6050 gyroscope into a smooth wireless
+      or USB-tethered mouse on Linux Wayland and X11 using /dev/uinput.
+    </p>
+    <p>
+      Features include dual-mode Wi-Fi UDP and USB Serial reception, One Euro Filter
+      tremor stabilization, interactive Balloon Pop Calibration, and customizable speed.
+    </p>
+  </description>
+  <launchable type="desktop-id">dev.dhyandev.AirMouse.desktop</launchable>
+  <url type="homepage">https://github.com/dhyandevp/air-mouse</url>
+  <provides>
+    <binary>air-mouse</binary>
+  </provides>
+</component>

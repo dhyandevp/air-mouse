@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Air Mouse
+Comment=Wireless Wi-Fi & USB Air Mouse receiver
+Exec=air-mouse
+Icon=dev.dhyandev.AirMouse
+Terminal=false
+Categories=Utility;HardwareSettings;
+StartupNotify=true
+StartupWMClass=dev.dhyandev.AirMouse
