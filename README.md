@@ -1,43 +1,106 @@
-# Air Mouse (ESP8266 + MPU-6050)
+<div align="center">
 
-A low-latency wireless Air Mouse using an **ESP8266 (NodeMCU)** + **MPU-6050** gyroscope sending UDP packets to a native **Linux GTK4 / Libadwaita** receiver (`air_mouse.py`) with `/dev/uinput` virtual mouse injection, **One Euro Filter** tremor stabilization, and an interactive **Balloon Pop Calibration** screen.
+# 🖱️ Air Mouse (ESP8266 + MPU-6050)
 
-## Features
+**Low-latency wireless Air Mouse powered by an ESP8266 NodeMCU & MPU-6050 gyroscope, paired with a native Linux GTK4 / Libadwaita receiver, `/dev/uinput` virtual mouse driver, One Euro Filter tremor stabilization, and interactive Balloon Pop Calibration.**
 
-- **Hardware + Software Stabilization**:
-  - MPU-6050 hardware 20 Hz Digital Low-Pass Filter (`0x1A = 0x04`)
-  - Adaptive **One Euro Filter** on the PC receiver (absorbs 8–12 Hz hand tremor at low speeds with zero sweep lag)
-- **Single-Button Tap & Hold Controls** (onboard `FLASH` / `D3` button):
-  - **1 Click (tap)**: Left Click
-  - **1 Click & Hold**: Left Click & Hold (drag)
-  - **2 Clicks (double tap)**: Double Left Click
-  - **3 Clicks (triple tap)**: Right Click (or **3 Clicks & Hold** for Right Click & Hold)
-  - **Anti-slip click freeze**: Freezes cursor movement during click taps so pressing the physical button doesn't push the cursor off target
-- **Interactive Balloon Calibration**:
-  - Measures resting drift & tremor deadzone, then lets you pop **UP**, **DOWN**, **LEFT**, **RIGHT** balloons to auto-detect axis mapping and direction
-- **Native Linux Wayland & X11 Support**:
-  - Uses `/dev/uinput` directly (avoids Wayland Remote Desktop permission prompts)
-  - Optional **Start on Boot** toggle (`~/.config/autostart`)
+[![CI](https://github.com/dhyandevp/air-mouse/actions/workflows/ci.yml/badge.svg)](https://github.com/dhyandevp/air-mouse/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![ESP8266](https://img.shields.io/badge/Hardware-ESP8266%20%2B%20MPU6050-orange.svg)](#hardware-wiring)
+[![Linux](https://img.shields.io/badge/OS-Linux%20Wayland%20%26%20X11-informational.svg)](#2-pc-receiver-linux)
+[![GTK4](https://img.shields.io/badge/UI-GTK4%20%2F%20Libadwaita-4A86CF.svg)](#features)
 
-## Hardware Wiring (NodeMCU + MPU-6050)
+</div>
 
-| MPU-6050 | NodeMCU (ESP8266) |
-| :--- | :--- |
-| VCC | 3.3V |
-| GND | GND |
-| SCL | D1 (GPIO 5) |
-| SDA | D2 (GPIO 4) |
+---
 
-## Setup
+## 🎥 Demo
 
-### 1. Firmware (ESP8266)
+<div align="center">
+  <img src="docs/media/demo.gif" alt="Air Mouse Live Demo" width="300" />
+  <br />
+  <sub><a href="docs/media/demo.mp4">Watch full 720p demo video (docs/media/demo.mp4)</a></sub>
+</div>
 
-1. Copy the example secrets header and fill in your Wi-Fi and PC IP:
+---
+
+## 📸 Hardware & Calibration
+
+| Breadboard Wiring | In-Hand Grip | Click-Ready Grip |
+| :---: | :---: | :---: |
+| <img src="docs/media/hardware-wiring.jpg" alt="NodeMCU ESP8266 and MPU-6050 breadboard wiring" width="260" /> | <img src="docs/media/in-hand.jpg" alt="Air Mouse prototype held in hand" width="260" /> | <img src="docs/media/click-grip.jpg" alt="Thumb positioned on onboard FLASH button" width="260" /> |
+
+### Interactive Balloon Pop Calibration
+<div align="center">
+  <img src="docs/media/balloon-calibration.png" alt="Balloon Pop Calibration Screen" width="600" />
+  <br />
+  <sub>Hold still for 2.5s to measure resting drift & deadzone, then move toward each glowing balloon (UP, DOWN, LEFT, RIGHT) and click to pop it — automatically mapping your sensor axes and orientation.</sub>
+</div>
+
+---
+
+## ✨ Features
+
+- **Dual-Layer Tremor Stabilization**:
+  - **Hardware**: MPU-6050 internal 20 Hz Digital Low-Pass Filter (`0x1A = 0x04`) strips high-frequency sensor noise on-chip.
+  - **Software**: Adaptive **One Euro Filter** in `air_mouse.py` absorbs 8–12 Hz hand tremor during slow aiming while keeping fast sweeps lag-free.
+- **Anti-Slip Click Freeze**:
+  - Locks cursor movement at **0 ms** the instant the button pin goes `LOW` and holds for **100 ms** after release so pushing or lifting your finger never nudges the cursor off target.
+- **Low-Latency Wi-Fi UDP (125 Hz)**:
+  - `WiFi.setSleepMode(WIFI_NONE_SLEEP)` eliminates ESP8266 modem-sleep packet jitter, with static IP support.
+- **Native Wayland & X11 Support**:
+  - Injects cursor & click events directly via Linux `/dev/uinput` — no XWayland Remote Desktop permission prompts.
+- **Native GTK4 / Libadwaita App**:
+  - **Start / Stop** receiver controls, live **Speed** & **Jitter Smoothing** sliders, **Re-Zero Drift (1.5s)** button, **Invert** toggles, and **Start on Boot** (`~/.config/autostart`).
+
+---
+
+## 🧭 Architecture
+
+```mermaid
+flowchart LR
+    A["MPU-6050 Gyro\n(20 Hz Hardware DLPF)"] -->|I2C D1/D2| B["ESP8266 NodeMCU\n(125 Hz + Tap/Hold + Freeze)"]
+    B -->|UDP :4210\ndx,dy,left,right| C["air_mouse.py\n(GTK4 + One Euro Filter)"]
+    C -->|/dev/uinput| D["Linux Wayland / X11\nVirtual Mouse"]
+```
+
+---
+
+## 🔌 Hardware Wiring
+
+| MPU-6050 Pin | NodeMCU (ESP8266) Pin | Purpose |
+| :--- | :--- | :--- |
+| `VCC` | `3.3V` | Power |
+| `GND` | `GND` | Ground |
+| `SCL` | `D1` (GPIO 5) | I2C Clock |
+| `SDA` | `D2` (GPIO 4) | I2C Data |
+
+> Uses the onboard **FLASH** button (`D3` / GPIO 0) for all mouse clicks — no external button required.
+
+---
+
+## 🕹️ Button Controls
+
+| Action | Mouse Output | Details |
+| :--- | :--- | :--- |
+| **1 Click** (single tap) | **Left Click** | `65 ms` pulse after `150 ms` tap window |
+| **1 Click & Hold** (`≥ 220 ms`) | **Left Click & Hold** | Unlocks movement for dragging/selecting |
+| **2 Clicks** (double tap) | **Double Left Click** | Two clean `50 ms` pulses `50 ms` apart |
+| **3 Clicks** (triple tap) | **Right Click** | Context menu click without stray left clicks |
+| **3 Clicks & Hold** | **Right Click & Hold** | Right-drag until released |
+
+---
+
+## 🚀 Quick Start
+
+### 1. ESP8266 Firmware
+
+1. Copy the example config header and add your local Wi-Fi & PC IP:
    ```bash
    cp air_mouse/secrets.example.h air_mouse/secrets.h
    ```
-2. Edit `air_mouse/secrets.h` with your `WIFI_SSID`, `WIFI_PASS`, `PC_IP`, and `STATIC_IP`.
-3. Compile and upload with Arduino IDE or `arduino-cli`:
+2. Edit `air_mouse/secrets.h` (`WIFI_SSID`, `WIFI_PASS`, `PC_IP`, `STATIC_IP`).
+3. Compile and flash using `arduino-cli` (or Arduino IDE):
    ```bash
    arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 air_mouse
    arduino-cli upload -p /dev/ttyUSB0 --fqbn esp8266:esp8266:nodemcuv2 air_mouse
@@ -45,12 +108,18 @@ A low-latency wireless Air Mouse using an **ESP8266 (NodeMCU)** + **MPU-6050** g
 
 ### 2. PC Receiver (Linux)
 
-Requires Python 3, PyGObject (`Gtk 4.0`, `Adw 1`), `pycairo`, and read/write access to `/dev/uinput` (e.g., user in the `input` group).
+Ensure your user has access to `/dev/uinput` (e.g. `input` group) and PyGObject (`Gtk 4.0`, `Adw 1`, `pycairo`) is installed:
 
 ```bash
 python3 air_mouse.py
 ```
 
-- Click **Start Air Mouse** to begin receiving on UDP port `4210`.
-- Click **Calibrate (Pop Balloons)** to calibrate zero-drift and axis directions.
-- Adjust **Speed Multiplier** and **Jitter Smoothing** live.
+1. Open **Air Mouse** and click **Start Air Mouse**.
+2. Click **Calibrate (Pop Balloons)** to zero drift and map directions.
+3. Tune **Speed Multiplier** (recommended `3.00x`) and **Jitter Smoothing** (recommended `5%` with the hardware DLPF enabled).
+
+---
+
+## 📄 License
+
+This project is licensed under the [MIT License](LICENSE).
