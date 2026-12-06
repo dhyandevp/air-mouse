@@ -906,39 +906,24 @@ def find_app_icon_path() -> str | None:
 
 
 APP_CSS = """
-window, .background {
-    background-color: #18221d;
-    color: #faf7f0;
-}
-headerbar {
-    background-color: #141d18;
-    border-bottom: 1px solid #2a3a31;
-}
-.boxed-list, list.boxed-list > row {
-    background-color: #212f28;
-    border-color: #2f4037;
-}
-button.suggested-action {
-    background-color: #f2b830;
-    color: #18201b;
-    font-weight: 700;
-}
-button.suggested-action:hover {
-    background-color: #f6c652;
-}
-button.destructive-action {
-    background-color: #b8443e;
-    color: #faf7f0;
-    font-weight: 600;
-}
+@define-color window_bg_color #18221d;
+@define-color window_fg_color #f4f1ea;
+@define-color view_bg_color #141c18;
+@define-color view_fg_color #f4f1ea;
+@define-color headerbar_bg_color #141d18;
+@define-color headerbar_fg_color #f4f1ea;
+@define-color card_bg_color #212f28;
+@define-color card_fg_color #f4f1ea;
+@define-color popover_bg_color #24332b;
+@define-color popover_fg_color #f4f1ea;
+@define-color accent_bg_color #e6ad2b;
+@define-color accent_fg_color #161d19;
+@define-color accent_color #f2b830;
+@define-color destructive_bg_color #b8443e;
+@define-color destructive_fg_color #faf7f0;
+
 switch:checked {
     background-color: #546e42;
-}
-scale highlight {
-    background-color: #f2b830;
-}
-scale slider {
-    background-color: #faf7f0;
 }
 """
 
@@ -963,6 +948,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.cal_window: BalloonCalibrationWindow | None = None
         self.last_ui_update = 0.0
         self.manual_stopped = False
+        self._save_timer_id = 0
 
         self._build_ui()
         self.connect("close-request", self._on_close)
@@ -1277,19 +1263,30 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.manual_stopped = True
         self._stop_receiver()
 
+    def _schedule_save(self) -> None:
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+        self._save_timer_id = GLib.timeout_add(300, self._flush_save)
+
+    def _flush_save(self) -> bool:
+        self._save_timer_id = 0
+        with self.lock:
+            save_config(self.config)
+        return False
+
     def _on_speed_changed(self, scale: Gtk.Scale) -> None:
         val = round(scale.get_value(), 2)
         with self.lock:
             self.config["speed"] = val
-            save_config(self.config)
         self.speed_value_label.set_text(f"{val:.2f}x")
+        self._schedule_save()
 
     def _on_smooth_changed(self, scale: Gtk.Scale) -> None:
         val = round(scale.get_value(), 2)
         with self.lock:
             self.config["smoothing"] = val
-            save_config(self.config)
         self.smooth_value_label.set_text(f"{int(val * 100)}%")
+        self._schedule_save()
 
     def _on_invert_toggled(self, _btn: Gtk.CheckButton) -> None:
         if getattr(self, "_syncing_invert", False):

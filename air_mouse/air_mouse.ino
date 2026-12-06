@@ -343,7 +343,7 @@ void loop() {
       Serial.println(WiFi.localIP());
     }
     unsigned long nowMs = millis();
-    bool active = (dx != 0 || dy != 0 || leftBtn != prevLeftUdp || rightBtn != prevRightUdp);
+    bool active = (dx != 0 || dy != 0 || leftBtn != 0 || rightBtn != 0 || leftBtn != prevLeftUdp || rightBtn != prevRightUdp);
     if (active || (nowMs - lastUdpHeartbeat) >= 250) {
       udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
       udp.write(packet);
