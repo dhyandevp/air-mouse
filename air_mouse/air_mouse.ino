@@ -18,6 +18,8 @@ struct WifiConfig {
 
 WifiConfig wifiCfg;
 bool wifiAnnounced = false;
+bool wifiErrorAnnounced = false;
+unsigned long wifiConnectStartedMs = 0;
 
 // --- Hardware & Tuning ---
 
@@ -258,11 +260,14 @@ void loadWifiConfig() {
 
 void connectWifi() {
   if (strcmp(wifiCfg.ssid, "YOUR_WIFI_SSID") == 0 || wifiCfg.ssid[0] == '\0') {
+    wifiConnectStartedMs = 0;
     Serial.println("No Wi-Fi configured yet — running in USB Serial mode.");
     return;
   }
 
   wifiAnnounced = false;
+  wifiErrorAnnounced = false;
+  wifiConnectStartedMs = millis();
   WiFi.disconnect(true);
   WiFi.mode(WIFI_STA);
   if (wifiCfg.staticIp[0] != 0) {
@@ -279,11 +284,12 @@ void connectWifi() {
 }
 
 void applySerialConfigLine(const char *line) {
-  if (strncmp(line, "SET_WIFI:", 9) != 0) return;
+  const char *cmd = strstr(line, "SET_WIFI:");
+  if (!cmd) return;
 
   // Format: SET_WIFI:ssid|pass|pc_ip|static_ip|port
   char buf[192];
-  strncpy(buf, line + 9, sizeof(buf) - 1);
+  strncpy(buf, cmd + 9, sizeof(buf) - 1);
   buf[sizeof(buf) - 1] = '\0';
 
   char *p1 = strchr(buf, '|');
@@ -338,9 +344,9 @@ void checkSerialConfig() {
         applySerialConfigLine(rxBuf);
       }
       rxLen = 0;
-    } else if (rxLen < sizeof(rxBuf) - 1) {
+    } else if ((unsigned char)c >= 0x20 && rxLen < sizeof(rxBuf) - 1) {
       rxBuf[rxLen++] = c;
-    } else {
+    } else if (rxLen >= sizeof(rxBuf) - 1) {
       rxLen = 0;
     }
   }
@@ -419,6 +425,7 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiAnnounced) {
       wifiAnnounced = true;
+      wifiErrorAnnounced = false;
       WiFi.setSleepMode(WIFI_NONE_SLEEP);
       Serial.print("WIFI_CONNECTED_IP:");
       Serial.println(WiFi.localIP());
@@ -428,5 +435,21 @@ void loop() {
     udp.endPacket();
   } else {
     wifiAnnounced = false;
+    if (wifiConnectStartedMs != 0 && !wifiErrorAnnounced) {
+      wl_status_t st = WiFi.status();
+      if (st == WL_NO_SSID_AVAIL) {
+        wifiErrorAnnounced = true;
+        Serial.println("WIFI_ERROR:SSID_NOT_FOUND");
+      } else if (st == WL_WRONG_PASSWORD) {
+        wifiErrorAnnounced = true;
+        Serial.println("WIFI_ERROR:WRONG_PASSWORD");
+      } else if (st == WL_CONNECT_FAILED) {
+        wifiErrorAnnounced = true;
+        Serial.println("WIFI_ERROR:CONNECT_FAILED");
+      } else if ((millis() - wifiConnectStartedMs) > 12000) {
+        wifiErrorAnnounced = true;
+        Serial.println("WIFI_ERROR:TIMEOUT");
+      }
+    }
   }
 }
