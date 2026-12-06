@@ -315,7 +315,10 @@ def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float,
     mdy = sum(abs(y - oy) for y in ys) / len(ys)
     sx = math.sqrt(sum((x - ox) ** 2 for x in xs) / len(xs))
     sy = math.sqrt(sum((y - oy) ** 2 for y in ys) / len(ys))
-    deadzone = max(1.0, min(3.0, round(max(mdx + sx, mdy + sy), 2)))
+    # Only apply extra deadzone if there is actual resting jitter/bias;
+    # otherwise keep deadzone low (0.5) so 1-unit raw movements aren't swallowed.
+    raw_dz = round(max(mdx + sx, mdy + sy), 2)
+    deadzone = min(2.5, raw_dz) if raw_dz > 0.5 else 0.5
     return round(ox, 3), round(oy, 3), deadzone
 
 
@@ -421,6 +424,7 @@ class BalloonCalibrationWindow(Adw.Window):
         self.cursor_y = 0.0
         self.raw_travel_dx = 0.0
         self.raw_travel_dy = 0.0
+        self.stage_sums: dict[str, list[float]] = {k: [0.0, 0.0] for k in BALLOON_ORDER}
         self.prev_right = 0
 
         self.popped: set[str] = set()
@@ -475,50 +479,42 @@ class BalloonCalibrationWindow(Adw.Window):
 
             adj_dx = dx - self.offset_x
             adj_dy = dy - self.offset_y
-            if abs(adj_dx) <= self.deadzone:
+            if abs(adj_dx) <= min(0.5, self.deadzone):
                 adj_dx = 0.0
-            if abs(adj_dy) <= self.deadzone:
+            if abs(adj_dy) <= min(0.5, self.deadzone):
                 adj_dy = 0.0
 
             self.raw_travel_dx += adj_dx
             self.raw_travel_dy += adj_dy
+            if self.stage in self.stage_sums:
+                self.stage_sums[self.stage][0] += adj_dx
+                self.stage_sums[self.stage][1] += adj_dy
 
-            # Auto-lock vertical axis on first strong movement during UP
-            if self.stage in ("up", "down") and self.y_axis is None:
-                if abs(self.raw_travel_dx) > 12.0 or abs(self.raw_travel_dy) > 12.0:
-                    if abs(self.raw_travel_dy) >= abs(self.raw_travel_dx):
-                        self.y_axis = 1
-                        net = self.raw_travel_dy
-                    else:
-                        self.y_axis = 0
-                        net = self.raw_travel_dx
-                    # For UP, screen Y must be negative; for DOWN, positive
-                    self.y_sign = (-1 if net >= 0 else 1) if self.stage == "up" else (1 if net >= 0 else -1)
-
-            # Auto-lock horizontal axis on first strong movement during LEFT/RIGHT
-            if self.stage in ("left", "right") and self.x_axis is None:
-                other = (1 - self.y_axis) if self.y_axis is not None else 0
-                vals = (self.raw_travel_dx, self.raw_travel_dy)
-                if abs(vals[other]) > 8.0:
-                    self.x_axis = other
-                    net = vals[self.x_axis]
-                    # For LEFT, screen X must be negative; for RIGHT, positive
-                    self.x_sign = (-1 if net >= 0 else 1) if self.stage == "left" else (1 if net >= 0 else -1)
-
+            # Dynamically steer along the strongest movement axis without premature locking
             raw = (adj_dx, adj_dy)
-            arena_speed = 1.2
-            if self.stage in ("left", "right"):
-                self.cursor_y = 0.0
-                if self.x_axis is not None:
-                    self.cursor_x += raw[self.x_axis] * self.x_sign * arena_speed
-                else:
-                    self.cursor_x += adj_dx * arena_speed
-            elif self.stage in ("up", "down"):
+            arena_speed = 1.6
+            if self.stage in ("up", "down"):
                 self.cursor_x = 0.0
-                if self.y_axis is not None:
-                    self.cursor_y += raw[self.y_axis] * self.y_sign * arena_speed
+                if abs(self.raw_travel_dy) >= abs(self.raw_travel_dx):
+                    dyn_axis = 1
+                    dyn_net = self.raw_travel_dy
                 else:
-                    self.cursor_y += adj_dy * arena_speed
+                    dyn_axis = 0
+                    dyn_net = self.raw_travel_dx
+                if abs(dyn_net) > 3.0:
+                    dyn_sign = (-1 if dyn_net >= 0 else 1) if self.stage == "up" else (1 if dyn_net >= 0 else -1)
+                    self.cursor_y += raw[dyn_axis] * dyn_sign * arena_speed
+            elif self.stage in ("left", "right"):
+                self.cursor_y = 0.0
+                if abs(self.raw_travel_dx) >= abs(self.raw_travel_dy):
+                    dyn_axis = 0
+                    dyn_net = self.raw_travel_dx
+                else:
+                    dyn_axis = 1
+                    dyn_net = self.raw_travel_dy
+                if abs(dyn_net) > 3.0:
+                    dyn_sign = (-1 if dyn_net >= 0 else 1) if self.stage == "left" else (1 if dyn_net >= 0 else -1)
+                    self.cursor_x += raw[dyn_axis] * dyn_sign * arena_speed
 
             # Clamp crosshair inside arena
             w = max(400.0, float(self.canvas.get_width() or 780))
@@ -560,14 +556,31 @@ class BalloonCalibrationWindow(Adw.Window):
             else:
                 self.stage = "done"
                 self.hint_text = "All balloons popped! Calibration saved."
+                # Compute final axes from full UP/DOWN and LEFT/RIGHT vectors
+                vert_dx = self.stage_sums["down"][0] - self.stage_sums["up"][0]
+                vert_dy = self.stage_sums["down"][1] - self.stage_sums["up"][1]
+                if abs(vert_dy) >= abs(vert_dx):
+                    y_axis = 1
+                    y_sign = 1 if vert_dy >= 0 else -1
+                else:
+                    y_axis = 0
+                    y_sign = 1 if vert_dx >= 0 else -1
+
+                x_axis = 1 - y_axis
+                horiz_vec = (
+                    self.stage_sums["right"][0] - self.stage_sums["left"][0],
+                    self.stage_sums["right"][1] - self.stage_sums["left"][1],
+                )
+                x_sign = 1 if horiz_vec[x_axis] >= 0 else -1
+
                 result = {
                     "offset_x": round(self.offset_x, 3),
                     "offset_y": round(self.offset_y, 3),
                     "deadzone": self.deadzone,
-                    "x_axis": self.x_axis if self.x_axis is not None else 0,
-                    "x_sign": self.x_sign,
-                    "y_axis": self.y_axis if self.y_axis is not None else 1,
-                    "y_sign": self.y_sign,
+                    "x_axis": x_axis,
+                    "x_sign": x_sign,
+                    "y_axis": y_axis,
+                    "y_sign": y_sign,
                 }
                 GLib.timeout_add(650, self._finish_and_close, result)
         else:
