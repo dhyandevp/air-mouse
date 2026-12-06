@@ -1,0 +1,325 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Air Mouse — ESP8266 Web Flasher</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3584e4;
+      --accent-hover: #4c95ec;
+      --green: #3fb950;
+      --warn: #d29922;
+      --red: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      padding: 32px 16px;
+    }
+    .container {
+      width: 100%;
+      max-width: 560px;
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px;
+      margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; }
+    p.sub { margin: 0 0 18px; color: var(--muted); font-size: 0.92rem; line-height: 1.45; }
+    h2 { margin: 0 0 14px; font-size: 1.05rem; color: #c9d1d9; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .full { grid-column: 1 / -1; }
+    label {
+      display: block;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    input {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #0d1117;
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    input:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .actions {
+      display: flex;
+      gap: 10px;
+      margin-top: 18px;
+    }
+    button {
+      flex: 1;
+      padding: 12px 16px;
+      border: none;
+      border-radius: 9px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      color: #fff;
+      background: var(--accent);
+      transition: background 0.15s;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button.secondary {
+      background: #21262d;
+      border: 1px solid var(--border);
+    }
+    button.secondary:hover:not(:disabled) { background: #30363d; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .progress-wrap {
+      margin-top: 16px;
+      background: #0d1117;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      height: 14px;
+      overflow: hidden;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width 0.2s;
+    }
+    .status {
+      margin-top: 10px;
+      font-size: 0.9rem;
+      color: var(--muted);
+    }
+    pre#log {
+      margin: 14px 0 0;
+      padding: 12px;
+      border-radius: 8px;
+      background: #090c10;
+      border: 1px solid var(--border);
+      color: #8b949e;
+      font-size: 0.78rem;
+      max-height: 180px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+    .warn {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: rgba(210, 153, 34, 0.14);
+      border: 1px solid rgba(210, 153, 34, 0.4);
+      color: #e3b341;
+      font-size: 0.86rem;
+      margin-bottom: 14px;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>Air Mouse — ESP8266 Web Flasher</h1>
+      <p class="sub">
+        Flash the Air Mouse firmware to your ESP8266 / NodeMCU directly from your browser
+        and automatically save your Wi-Fi configuration to the board.
+      </p>
+
+      <div id="browserWarn" class="warn">
+        Web Serial is not supported in this browser. Please open this page in Chrome, Edge, or Brave on desktop.
+      </div>
+
+      <h2>1. Wi-Fi &amp; PC Configuration (Optional for USB-only)</h2>
+      <div class="grid">
+        <div class="full">
+          <label for="ssid">Wi-Fi SSID (2.4 GHz)</label>
+          <input id="ssid" type="text" placeholder="Your 2.4 GHz Wi-Fi name" />
+        </div>
+        <div class="full">
+          <label for="pass">Wi-Fi Password</label>
+          <input id="pass" type="password" placeholder="Your Wi-Fi password" />
+        </div>
+        <div>
+          <label for="pcIp">PC IP Address</label>
+          <input id="pcIp" type="text" value="192.168.1.100" />
+        </div>
+        <div>
+          <label for="staticIp">ESP8266 Static IP</label>
+          <input id="staticIp" type="text" value="192.168.1.29" />
+        </div>
+        <div class="full">
+          <label for="port">UDP Port</label>
+          <input id="port" type="number" value="4210" />
+        </div>
+      </div>
+
+      <div class="actions">
+        <button id="flashBtn">Connect &amp; Flash ESP8266</button>
+        <button id="wifiOnlyBtn" class="secondary">Send Wi-Fi Config Only</button>
+      </div>
+
+      <div class="progress-wrap">
+        <div id="progressBar" class="progress-bar"></div>
+      </div>
+      <div id="status" class="status">Ready. Connect your NodeMCU via USB and click Flash.</div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script type="module">
+    import { ESPLoader, Transport } from "https://unpkg.com/esptool-js@0.4.5/bundle.js";
+
+    const flashBtn = document.getElementById("flashBtn");
+    const wifiOnlyBtn = document.getElementById("wifiOnlyBtn");
+    const statusEl = document.getElementById("status");
+    const logEl = document.getElementById("log");
+    const progressBar = document.getElementById("progressBar");
+    const browserWarn = document.getElementById("browserWarn");
+
+    if (!("serial" in navigator)) {
+      browserWarn.style.display = "block";
+      flashBtn.disabled = true;
+      wifiOnlyBtn.disabled = true;
+    }
+
+    function log(msg) {
+      logEl.textContent += msg + "\n";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    function setBusy(busy) {
+      flashBtn.disabled = busy;
+      wifiOnlyBtn.disabled = busy;
+    }
+
+    function buildWifiCommand() {
+      const ssid = document.getElementById("ssid").value.trim();
+      const pass = document.getElementById("pass").value;
+      const pcIp = document.getElementById("pcIp").value.trim() || "192.168.1.100";
+      const staticIp = document.getElementById("staticIp").value.trim() || "192.168.1.29";
+      const port = document.getElementById("port").value.trim() || "4210";
+      if (!ssid) return null;
+      return `SET_WIFI:${ssid}|${pass}|${pcIp}|${staticIp}|${port}\n`;
+    }
+
+    async function sendWifiOverSerial(port, cmd) {
+      await port.open({ baudRate: 115200 });
+      const writer = port.writable.getWriter();
+      try {
+        await writer.write(new TextEncoder().encode(cmd));
+        log("Sent Wi-Fi config to ESP8266 EEPROM.");
+      } finally {
+        writer.releaseLock();
+        await port.close();
+      }
+    }
+
+    flashBtn.addEventListener("click", async () => {
+      let port = null;
+      let transport = null;
+      setBusy(true);
+      logEl.textContent = "";
+      progressBar.style.width = "0%";
+
+      try {
+        statusEl.textContent = "Select your ESP8266 / NodeMCU USB port...";
+        port = await navigator.serial.requestPort();
+        transport = new Transport(port, true);
+
+        const terminal = {
+          clean: () => {},
+          writeLine: (data) => log(data),
+          write: (data) => { logEl.textContent += data; },
+        };
+
+        statusEl.textContent = "Connecting to ESP8266 bootloader...";
+        const esploader = new ESPLoader({ transport, baudrate: 115200, terminal });
+        await esploader.main();
+
+        statusEl.textContent = "Downloading firmware binary...";
+        const resp = await fetch("./firmware/air_mouse.ino.bin");
+        if (!resp.ok) throw new Error(`Failed to fetch firmware (${resp.status})`);
+        const binBuf = await resp.arrayBuffer();
+        const bytes = new Uint8Array(binBuf);
+        let binStr = "";
+        for (let i = 0; i < bytes.length; i++) {
+          binStr += String.fromCharCode(bytes[i]);
+        }
+
+        statusEl.textContent = "Flashing ESP8266...";
+        await esploader.writeFlash({
+          fileArray: [{ data: binStr, address: 0x00000 }],
+          flashSize: "keep",
+          flashMode: "keep",
+          flashFreq: "keep",
+          eraseAll: false,
+          compress: true,
+          reportProgress: (_idx, written, total) => {
+            const pct = Math.round((written / total) * 100);
+            progressBar.style.width = `${pct}%`;
+            statusEl.textContent = `Flashing... ${pct}%`;
+          },
+        });
+
+        await esploader.hardReset();
+        await transport.disconnect();
+        transport = null;
+
+        const wifiCmd = buildWifiCommand();
+        if (wifiCmd) {
+          statusEl.textContent = "Waiting for ESP8266 to boot and saving Wi-Fi config...";
+          await new Promise((r) => setTimeout(r, 2200));
+          await sendWifiOverSerial(port, wifiCmd);
+          statusEl.textContent = "Flashed and Wi-Fi configured! Ready to use.";
+        } else {
+          statusEl.textContent = "Flashed successfully! Ready for USB mode (or configure Wi-Fi anytime).";
+        }
+        progressBar.style.width = "100%";
+      } catch (err) {
+        log(`Error: ${err.message || err}`);
+        statusEl.textContent = `Failed: ${err.message || err}`;
+      } finally {
+        if (transport) {
+          try { await transport.disconnect(); } catch {}
+        }
+        setBusy(false);
+      }
+    });
+
+    wifiOnlyBtn.addEventListener("click", async () => {
+      const cmd = buildWifiCommand();
+      if (!cmd) {
+        statusEl.textContent = "Please enter a Wi-Fi SSID first.";
+        return;
+      }
+      setBusy(true);
+      try {
+        statusEl.textContent = "Select your ESP8266 USB port...";
+        const port = await navigator.serial.requestPort();
+        await sendWifiOverSerial(port, cmd);
+        statusEl.textContent = "Wi-Fi configuration saved to ESP8266 EEPROM!";
+      } catch (err) {
+        log(`Error: ${err.message || err}`);
+        statusEl.textContent = `Failed: ${err.message || err}`;
+      } finally {
+        setBusy(false);
+      }
+    });
+  </script>
+</body>
+</html>

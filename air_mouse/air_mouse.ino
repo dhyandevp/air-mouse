@@ -1,7 +1,21 @@
+#include <EEPROM.h>
 #include <ESP8266WiFi.h>
 #include <WiFiUdp.h>
 #include <Wire.h>
 #include "secrets.h"
+
+#define WIFI_CFG_MAGIC 0x41495231UL
+
+struct WifiConfig {
+  uint32_t magic;
+  char ssid[64];
+  char pass[64];
+  char pcIp[32];
+  uint16_t udpPort;
+  uint8_t staticIp[4];
+};
+
+WifiConfig wifiCfg;
 
 // --- Hardware & Tuning ---
 
@@ -182,8 +196,96 @@ void updateButton(int &leftOut, int &rightOut) {
   }
 }
 
+void loadWifiConfig() {
+  EEPROM.begin(sizeof(WifiConfig));
+  EEPROM.get(0, wifiCfg);
+  if (wifiCfg.magic != WIFI_CFG_MAGIC || wifiCfg.ssid[0] == '\0') {
+    wifiCfg.magic = WIFI_CFG_MAGIC;
+    strncpy(wifiCfg.ssid, WIFI_SSID, sizeof(wifiCfg.ssid) - 1);
+    wifiCfg.ssid[sizeof(wifiCfg.ssid) - 1] = '\0';
+    strncpy(wifiCfg.pass, WIFI_PASS, sizeof(wifiCfg.pass) - 1);
+    wifiCfg.pass[sizeof(wifiCfg.pass) - 1] = '\0';
+    strncpy(wifiCfg.pcIp, PC_IP, sizeof(wifiCfg.pcIp) - 1);
+    wifiCfg.pcIp[sizeof(wifiCfg.pcIp) - 1] = '\0';
+    wifiCfg.udpPort = UDP_PORT;
+    IPAddress defIp(STATIC_IP);
+    for (int i = 0; i < 4; i++) wifiCfg.staticIp[i] = defIp[i];
+  }
+}
+
+void connectWifi() {
+  if (strcmp(wifiCfg.ssid, "YOUR_WIFI_SSID") == 0 || wifiCfg.ssid[0] == '\0') {
+    Serial.println("No Wi-Fi configured yet — running in USB Serial mode.");
+    return;
+  }
+
+  IPAddress localIP(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], wifiCfg.staticIp[3]);
+  IPAddress gateway(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
+  IPAddress subnet(SUBNET_MASK);
+  IPAddress dns(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
+  WiFi.config(localIP, gateway, subnet, dns);
+  WiFi.begin(wifiCfg.ssid, wifiCfg.pass);
+
+  unsigned long wifiStart = millis();
+  while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < 8000) {
+    delay(250);
+    Serial.print(".");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.print("\nWi-Fi Connected! IP: ");
+    Serial.println(WiFi.localIP());
+  } else {
+    Serial.println("\nWi-Fi unavailable — running in USB Serial mode.");
+  }
+}
+
+void checkSerialConfig() {
+  if (!Serial.available()) return;
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  if (!line.startsWith("SET_WIFI:")) return;
+
+  // Format: SET_WIFI:ssid|pass|pc_ip|static_ip|port
+  String payload = line.substring(9);
+  int p1 = payload.indexOf('|');
+  int p2 = payload.indexOf('|', p1 + 1);
+  int p3 = payload.indexOf('|', p2 + 1);
+  int p4 = payload.indexOf('|', p3 + 1);
+  if (p1 < 0 || p2 < 0 || p3 < 0 || p4 < 0) return;
+
+  String sSsid = payload.substring(0, p1);
+  String sPass = payload.substring(p1 + 1, p2);
+  String sPcIp = payload.substring(p2 + 1, p3);
+  String sStatic = payload.substring(p3 + 1, p4);
+  int sPort = payload.substring(p4 + 1).toInt();
+
+  wifiCfg.magic = WIFI_CFG_MAGIC;
+  strncpy(wifiCfg.ssid, sSsid.c_str(), sizeof(wifiCfg.ssid) - 1);
+  wifiCfg.ssid[sizeof(wifiCfg.ssid) - 1] = '\0';
+  strncpy(wifiCfg.pass, sPass.c_str(), sizeof(wifiCfg.pass) - 1);
+  wifiCfg.pass[sizeof(wifiCfg.pass) - 1] = '\0';
+  strncpy(wifiCfg.pcIp, sPcIp.c_str(), sizeof(wifiCfg.pcIp) - 1);
+  wifiCfg.pcIp[sizeof(wifiCfg.pcIp) - 1] = '\0';
+  wifiCfg.udpPort = (sPort > 0 && sPort <= 65535) ? (uint16_t)sPort : 4210;
+
+  IPAddress parsedIp;
+  if (parsedIp.fromString(sStatic)) {
+    for (int i = 0; i < 4; i++) wifiCfg.staticIp[i] = parsedIp[i];
+  }
+
+  EEPROM.put(0, wifiCfg);
+  EEPROM.commit();
+  Serial.println("WIFI_CFG_SAVED");
+  connectWifi();
+}
+
 void setup() {
   Serial.begin(115200);
+  Serial.setTimeout(50);
   pinMode(BTN_FLASH, INPUT_PULLUP);
 
   // Initialize MPU-6050
@@ -205,31 +307,12 @@ void setup() {
   calibrateGyro();
   Serial.println("Calibration done!");
 
-  // Connect to Wi-Fi with static IP
-  IPAddress localIP(STATIC_IP);
-  IPAddress gateway(GATEWAY_IP);
-  IPAddress subnet(SUBNET_MASK);
-  IPAddress dns(DNS_IP);
-
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
-  WiFi.config(localIP, gateway, subnet, dns);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-
-  unsigned long wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < 8000) {
-    delay(250);
-    Serial.print(".");
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("\nWi-Fi Connected! IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("\nWi-Fi unavailable — running in USB Serial mode.");
-  }
+  loadWifiConfig();
+  connectWifi();
 }
 
 void loop() {
+  checkSerialConfig();
   int16_t rawX, rawY, rawZ;
   readRawGyro(rawX, rawY, rawZ);
 
@@ -259,7 +342,7 @@ void loop() {
   // Dual-mode output: always stream over USB Serial (115200) and over Wi-Fi UDP when connected
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
-    udp.beginPacket(PC_IP, UDP_PORT);
+    udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
     udp.write(packet);
     udp.endPacket();
   }

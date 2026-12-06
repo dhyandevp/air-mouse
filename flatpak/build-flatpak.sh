@@ -38,6 +38,7 @@ flatpak build-finish "${APP_DIR}" \
   --socket=wayland \
   --socket=fallback-x11 \
   --device=all \
+  --filesystem=xdg-config/air-mouse:create \
   --filesystem=xdg-config/autostart:create
 
 flatpak build-export "${REPO_DIR}" "${APP_DIR}"

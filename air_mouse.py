@@ -163,6 +163,21 @@ class SerialPacketReader:
 
     def read_packet(self, timeout: float = 0.2) -> tuple[int, int, int, int] | None:
         while True:
+            # Drain any ready OS serial bytes immediately to prevent buffer lag
+            while True:
+                try:
+                    chunk = os.read(self.fd, 1024)
+                except BlockingIOError:
+                    break
+                if not chunk:
+                    raise OSError("USB serial device disconnected")
+                self._buf.extend(chunk)
+                if len(self._buf) > 4096:
+                    # Keep only most recent lines if buffer backed up
+                    last_nl = self._buf.rfind(b"\n", 0, -512)
+                    if last_nl != -1:
+                        del self._buf[: last_nl + 1]
+
             nl = self._buf.find(b"\n")
             if nl != -1:
                 line = self._buf[:nl].decode(errors="ignore").strip()
@@ -172,13 +187,10 @@ class SerialPacketReader:
                     return dx, dy, left, right
                 except ValueError:
                     continue
+
             r, _, _ = select.select([self.fd], [], [], timeout)
             if not r:
                 return None
-            chunk = os.read(self.fd, 512)
-            if not chunk:
-                return None
-            self._buf.extend(chunk)
 
     def close(self) -> None:
         if self.fd >= 0:
