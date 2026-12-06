@@ -24,9 +24,11 @@ float gyroXOffset = 0, gyroYOffset = 0, gyroZOffset = 0;
 
 enum BtnState {
   IDLE,
-  FIRST_DOWN,
-  WAIT_SECOND_TAP,
-  SECOND_DOWN,
+  TAP1_DOWN,
+  TAP1_WAIT,
+  TAP2_DOWN,
+  TAP2_WAIT,
+  TAP3_DOWN,
   LEFT_HOLD
 };
 
@@ -36,6 +38,8 @@ bool btnPressed = false;
 unsigned long lastDebounceTime = 0;
 unsigned long stateTime = 0;
 unsigned long leftPulseUntil = 0;
+unsigned long leftPulse2Start = 0;
+unsigned long leftPulse2Until = 0;
 unsigned long rightPulseUntil = 0;
 unsigned long dragUnlockTime = 0;
 unsigned long postFreezeUntil = 0;
@@ -81,26 +85,29 @@ void updateButton(int &leftOut, int &rightOut) {
     btnPressed = reading;
   }
 
-  leftOut = (now < leftPulseUntil) ? 1 : 0;
+  bool leftPulse1 = (now < leftPulseUntil);
+  bool leftPulse2 = (now >= leftPulse2Start && now < leftPulse2Until);
+  leftOut = (leftPulse1 || leftPulse2) ? 1 : 0;
   rightOut = (now < rightPulseUntil) ? 1 : 0;
+
   // Freeze immediately on raw press (0ms, before debounce) and during post-click settle
-  freezeCursor = (now < leftPulseUntil) || (now < rightPulseUntil) || (now < postFreezeUntil);
-  if (reading && btnState != LEFT_HOLD && btnState != SECOND_DOWN) {
+  freezeCursor = leftPulse1 || leftPulse2 || (now < rightPulseUntil) || (now < postFreezeUntil);
+  if (reading && btnState != LEFT_HOLD && btnState != TAP3_DOWN) {
     freezeCursor = true;
   }
 
   switch (btnState) {
     case IDLE:
       if (btnPressed) {
-        btnState = FIRST_DOWN;
+        btnState = TAP1_DOWN;
         stateTime = now;
         freezeCursor = true;
       }
       break;
 
-    case FIRST_DOWN:
+    case TAP1_DOWN:
       if (!btnPressed) {
-        btnState = WAIT_SECOND_TAP;
+        btnState = TAP1_WAIT;
         stateTime = now;
         freezeCursor = true;
       } else if ((now - stateTime) >= HOLD_MS) {
@@ -111,14 +118,13 @@ void updateButton(int &leftOut, int &rightOut) {
       }
       break;
 
-    case WAIT_SECOND_TAP:
+    case TAP1_WAIT:
       freezeCursor = true;
       if (btnPressed) {
-        btnState = SECOND_DOWN;
-        rightPulseUntil = now + CLICK_PULSE_MS;
-        dragUnlockTime = now + DRAG_UNLOCK_MS;
-        rightOut = 1;
+        btnState = TAP2_DOWN;
+        stateTime = now;
       } else if ((now - stateTime) >= TAP_GAP_MS) {
+        // 1 Click confirmed -> Single Left Click
         leftPulseUntil = now + CLICK_PULSE_MS;
         postFreezeUntil = now + CLICK_PULSE_MS + POST_CLICK_FREEZE_MS;
         leftOut = 1;
@@ -126,9 +132,36 @@ void updateButton(int &leftOut, int &rightOut) {
       }
       break;
 
-    case SECOND_DOWN:
+    case TAP2_DOWN:
+      freezeCursor = true;
+      if (!btnPressed) {
+        btnState = TAP2_WAIT;
+        stateTime = now;
+      }
+      break;
+
+    case TAP2_WAIT:
+      freezeCursor = true;
       if (btnPressed) {
+        // 3 Clicks -> Right Click
+        btnState = TAP3_DOWN;
+        rightPulseUntil = now + CLICK_PULSE_MS;
+        dragUnlockTime = now + DRAG_UNLOCK_MS;
         rightOut = 1;
+      } else if ((now - stateTime) >= TAP_GAP_MS) {
+        // 2 Clicks confirmed -> Double Left Click (two 50ms pulses 50ms apart)
+        leftPulseUntil = now + 50;
+        leftPulse2Start = now + 100;
+        leftPulse2Until = now + 150;
+        postFreezeUntil = now + 150 + POST_CLICK_FREEZE_MS;
+        leftOut = 1;
+        btnState = IDLE;
+      }
+      break;
+
+    case TAP3_DOWN:
+      if (btnPressed) {
+        rightOut = 1; // 3 Clicks & Hold -> Right Click held
         if (now < dragUnlockTime) {
           freezeCursor = true;
         }
@@ -140,7 +173,7 @@ void updateButton(int &leftOut, int &rightOut) {
 
     case LEFT_HOLD:
       if (btnPressed) {
-        leftOut = 1;
+        leftOut = 1; // 1 Click & Hold -> Left Click held (drag)
       } else {
         postFreezeUntil = now + POST_CLICK_FREEZE_MS;
         btnState = IDLE;

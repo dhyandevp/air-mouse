@@ -10,8 +10,8 @@ A low-latency wireless Air Mouse using an **ESP8266 (NodeMCU)** + **MPU-6050** g
 - **Single-Button Tap & Hold Controls** (onboard `FLASH` / `D3` button):
   - **1 Click (tap)**: Left Click
   - **1 Click & Hold**: Left Click & Hold (drag)
-  - **2 Clicks (double tap)**: Right Click
-  - **2 Clicks & Hold**: Right Click & Hold
+  - **2 Clicks (double tap)**: Double Left Click
+  - **3 Clicks (triple tap)**: Right Click (or **3 Clicks & Hold** for Right Click & Hold)
   - **Anti-slip click freeze**: Freezes cursor movement during click taps so pressing the physical button doesn't push the cursor off target
 - **Interactive Balloon Calibration**:
   - Measures resting drift & tremor deadzone, then lets you pop **UP**, **DOWN**, **LEFT**, **RIGHT** balloons to auto-detect axis mapping and direction
