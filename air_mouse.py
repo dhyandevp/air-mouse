@@ -754,6 +754,8 @@ class BalloonCalibrationWindow(Adw.Window):
 
         self.guard_until = 0.0
         self.prev_t: float | None = None
+        self.start_x = 0.0
+        self.start_y = 0.0
         self.cursor_x = 0.0
         self.cursor_y = 0.0
         self.stage_vec = [0.0, 0.0, 0.0]
@@ -807,6 +809,8 @@ class BalloonCalibrationWindow(Adw.Window):
             self.still_start = None
             self.still_samples.clear()
             self.still_sum = [0.0, 0.0, 0.0]
+            self.start_x = 0.0
+            self.start_y = 0.0
             self.cursor_x = 0.0
             self.cursor_y = 0.0
             self.stage_vec = [0.0, 0.0, 0.0]
@@ -837,9 +841,21 @@ class BalloonCalibrationWindow(Adw.Window):
 
     def _reset_balloon_stage(self, stage: str, now_s: float) -> None:
         self.stage = stage
-        self.guard_until = now_s + 0.40
-        self.cursor_x = 0.0
-        self.cursor_y = 0.0
+        self.guard_until = now_s + (0.55 if stage == "left" else 0.35)
+        w = max(400.0, float(self.canvas.get_width() or 780))
+        h = max(300.0, float(self.canvas.get_height() or 520))
+        cx, cy = w / 2.0, h / 2.0 + 22.0
+        if stage == "down":
+            ux, uy = self._balloon_pos("up", w, h)
+            self.start_x, self.start_y = ux - cx, uy - cy
+        elif stage == "right":
+            lx, ly = self._balloon_pos("left", w, h)
+            self.start_x, self.start_y = lx - cx, ly - cy
+        else:
+            self.start_x = 0.0
+            self.start_y = 0.0
+        self.cursor_x = self.start_x
+        self.cursor_y = self.start_y
         self.stage_vec = [0.0, 0.0, 0.0]
         self.peak_vec = [0.0, 0.0, 0.0]
         self.locked_dir = None
@@ -954,9 +970,12 @@ class BalloonCalibrationWindow(Adw.Window):
 
             bx, by = self._balloon_pos(self.stage, w, h)
             cx, cy = w / 2.0, h / 2.0 + 22.0
-            target_dx, target_dy = bx - cx, by - cy
-            target_dist = math.hypot(target_dx, target_dy)
-            px_per_deg = target_dist / (16.0 if self.is_v2 else 20.0)
+            sx, sy = cx + self.start_x, cy + self.start_y
+            target_dx, target_dy = bx - sx, by - sy
+            target_dist = max(1.0, math.hypot(target_dx, target_dy))
+            full_sweep = self.stage in ("down", "right")
+            span_deg = (24.0 if full_sweep else 16.0) if self.is_v2 else (30.0 if full_sweep else 20.0)
+            px_per_deg = target_dist / span_deg
 
             if self.locked_dir is not None:
                 proj = _dot3(self.stage_vec, self.locked_dir)
@@ -964,14 +983,14 @@ class BalloonCalibrationWindow(Adw.Window):
                     self.locked_dir = None
                     self.peak_vec = list(self.stage_vec)
                 else:
-                    travel = max(-45.0, min(target_dist * 1.15, proj * px_per_deg))
-                    self.cursor_x = (target_dx / target_dist) * travel
-                    self.cursor_y = (target_dy / target_dist) * travel
+                    travel = max(-45.0, min(target_dist * 1.10, proj * px_per_deg))
+                    self.cursor_x = self.start_x + (target_dx / target_dist) * travel
+                    self.cursor_y = self.start_y + (target_dy / target_dist) * travel
             else:
                 mag = _norm3(self.stage_vec)
                 travel = min(target_dist * 0.22, mag * px_per_deg)
-                self.cursor_x = (target_dx / target_dist) * travel
-                self.cursor_y = (target_dy / target_dist) * travel
+                self.cursor_x = self.start_x + (target_dx / target_dist) * travel
+                self.cursor_y = self.start_y + (target_dy / target_dist) * travel
 
     def _try_pop_balloon(
         self, w: float, h: float, force_allow: bool = False, now_s: float | None = None
