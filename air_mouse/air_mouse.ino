@@ -72,14 +72,14 @@ void readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
 
 void calibrateGyro() {
   long sumX = 0, sumY = 0, sumZ = 0;
-  const int samples = 300;
+  const int samples = 120;
   for (int i = 0; i < samples; i++) {
     int16_t gx, gy, gz;
     readRawGyro(gx, gy, gz);
     sumX += gx;
     sumY += gy;
     sumZ += gz;
-    delay(5);
+    delay(3);
   }
   gyroXOffset = sumX / (float)samples;
   gyroYOffset = sumY / (float)samples;
@@ -229,18 +229,7 @@ void connectWifi() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
   WiFi.config(localIP, gateway, subnet, dns);
   WiFi.begin(wifiCfg.ssid, wifiCfg.pass);
-
-  unsigned long wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED && (millis() - wifiStart) < 8000) {
-    delay(250);
-    Serial.print(".");
-  }
-  if (WiFi.status() == WL_CONNECTED) {
-    Serial.print("\nWi-Fi Connected! IP: ");
-    Serial.println(WiFi.localIP());
-  } else {
-    Serial.println("\nWi-Fi unavailable — running in USB Serial mode.");
-  }
+  // Non-blocking: Wi-Fi connects in background while USB Serial streams immediately!
 }
 
 void checkSerialConfig() {
@@ -302,7 +291,7 @@ void setup() {
   Wire.write(0x05);
   Wire.endTransmission(true);
 
-  delay(300); // Let DLPF settle before sampling resting bias
+  delay(150); // Let DLPF settle before sampling resting bias
   Serial.println("Keep sensor still... calibrating gyro.");
   calibrateGyro();
   Serial.println("Calibration done!");

@@ -13,5 +13,6 @@ images and video/
 # Build artifacts & OS files
 build/
 *.bin
+!web-flasher/firmware/air_mouse.ino.bin
 *.elf
 .DS_Store

@@ -148,7 +148,7 @@ class SerialPacketReader:
             attrs = termios.tcgetattr(self.fd)
             attrs[0] = 0  # iflag: raw
             attrs[1] = 0  # oflag: raw
-            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[2] = (termios.CS8 | termios.CREAD | termios.CLOCAL) & ~termios.HUPCL
             attrs[3] = 0  # lflag: non-canonical, no echo
             attrs[4] = termios.B115200
             attrs[5] = termios.B115200
@@ -899,9 +899,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
         self.cal_window: BalloonCalibrationWindow | None = None
         self.last_ui_update = 0.0
+        self.manual_stopped = False
 
         self._build_ui()
         self.connect("close-request", self._on_close)
+        GLib.timeout_add(500, self._usb_autoconnect_tick)
 
     def _build_ui(self) -> None:
         toolbar_view = Adw.ToolbarView()
@@ -1126,22 +1128,39 @@ class AirMouseWindow(Adw.ApplicationWindow):
     def _ready_subtitle(self) -> str:
         if self.config["mode"] == "usb":
             port = find_serial_port()
-            return f"USB Serial ready ({port})" if port else "Plug in ESP8266 via USB"
-        return f"Ready to listen on UDP port {self.port}"
+            return f"USB Serial ready ({port})" if port else "Waiting for ESP8266 via USB (auto-connects)..."
+        return f"Ready on UDP :{self.port}  |  Your PC IP: {detect_local_ip()}"
+
+    def _usb_autoconnect_tick(self) -> bool:
+        if (
+            self.config["mode"] == "usb"
+            and not self.running
+            and not self.manual_stopped
+            and self.cal_window is None
+            and self.root_stack.get_visible_child_name() == "main"
+        ):
+            port = find_serial_port()
+            if port:
+                self._start_receiver()
+            else:
+                self.status_row.set_subtitle("Waiting for ESP8266 via USB (auto-connects)...")
+        return True
 
     def _on_mode_changed(self, combo: Adw.ComboRow, _pspec) -> None:
         new_mode = "usb" if combo.get_selected() == 1 else "wifi"
         was_running = self.running
+        self.manual_stopped = False
         if was_running:
             self._stop_receiver()
         with self.lock:
             self.config["mode"] = new_mode
             save_config(self.config)
         self.status_row.set_subtitle(self._ready_subtitle())
-        if was_running:
+        if was_running or (new_mode == "usb" and find_serial_port()):
             self._start_receiver()
 
     def _finish_first_run(self, mode: str) -> None:
+        self.manual_stopped = False
         with self.lock:
             self.config["mode"] = mode
             self.config["setup_done"] = True
@@ -1149,6 +1168,8 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.mode_row.set_selected(1 if mode == "usb" else 0)
         self.status_row.set_subtitle(self._ready_subtitle())
         self.root_stack.set_visible_child_name("main")
+        if mode == "usb" and find_serial_port():
+            self._start_receiver()
 
     def _on_first_run_usb(self, _btn: Gtk.Button) -> None:
         port = find_serial_port()
@@ -1166,9 +1187,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
         WifiSetupWindow(self, on_complete=lambda: self._finish_first_run("wifi")).present()
 
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
+        self.manual_stopped = False
         self._start_receiver()
 
     def _on_stop_clicked(self, _btn: Gtk.Button) -> None:
+        self.manual_stopped = True
         self._stop_receiver()
 
     def _on_speed_changed(self, scale: Gtk.Scale) -> None:
@@ -1417,7 +1440,12 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.start_button.set_sensitive(False)
         self.stop_button.set_sensitive(True)
         self.status_row.set_title(running_title)
-        self.status_row.set_subtitle("Waiting for packets...")
+        if mode == "wifi":
+            self.status_row.set_subtitle(
+                f"Listening on {detect_local_ip()}:{self.port} — Power on ESP8266 or use Wi-Fi Setup"
+            )
+        else:
+            self.status_row.set_subtitle("USB connected — streaming...")
 
         self.receiver_thread = threading.Thread(target=self._receiver_loop, daemon=True)
         self.receiver_thread.start()
@@ -1461,8 +1489,9 @@ class AirMouseWindow(Adw.ApplicationWindow):
         while self.stop_event is not None and not self.stop_event.is_set():
             if self.serial_reader is not None:
                 try:
-                    pkt = self.serial_reader.read_packet(timeout=0.2)
+                    pkt = self.serial_reader.read_packet(timeout=0.05)
                 except OSError:
+                    GLib.idle_add(self._on_usb_disconnected)
                     break
                 if pkt is None:
                     continue
@@ -1560,6 +1589,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
                     self._update_status_subtitle,
                     f"Connected: {source_label}  |  dx={dx}, dy={dy}{btn_str}",
                 )
+
+    def _on_usb_disconnected(self) -> bool:
+        self._stop_receiver()
+        self.status_row.set_subtitle("USB disconnected — waiting to auto-reconnect...")
+        return False
 
     def _update_status_subtitle(self, text: str) -> bool:
         if self.running:
