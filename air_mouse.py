@@ -353,6 +353,57 @@ def drain_udp_socket(sock: socket.socket) -> None:
             pass
 
 
+def recv_udp_burst(
+    sock: socket.socket,
+    allowed_ip: str,
+    prev_left: int,
+    prev_right: int,
+) -> tuple[int, int, int, int, str] | None:
+    """Wait for a UDP packet, then coalesce any queued burst without losing button edges."""
+    while True:
+        data, addr = sock.recvfrom(1024)
+        if allowed_ip and addr[0] != allowed_ip:
+            continue
+        try:
+            dx, dy, left, right = map(int, data.decode().strip().split(","))
+            break
+        except ValueError:
+            continue
+
+    source_ip = addr[0]
+    if left != prev_left or right != prev_right:
+        return dx, dy, left, right, source_ip
+
+    prev_timeout = sock.gettimeout()
+    try:
+        sock.setblocking(False)
+        for _ in range(32):
+            try:
+                more_data, more_addr = sock.recvfrom(1024)
+            except BlockingIOError:
+                break
+            if allowed_ip and more_addr[0] != allowed_ip:
+                continue
+            try:
+                mdx, mdy, mleft, mright = map(int, more_data.decode().strip().split(","))
+            except ValueError:
+                continue
+            dx += mdx
+            dy += mdy
+            left = mleft
+            right = mright
+            source_ip = more_addr[0]
+            if left != prev_left or right != prev_right:
+                break
+    finally:
+        try:
+            sock.settimeout(prev_timeout)
+        except OSError:
+            pass
+
+    return dx, dy, left, right, source_ip
+
+
 def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float, float]:
     """Compute outlier-resistant trimmed mean offsets and tremor deadzone."""
     xs = sorted(x for x, _ in samples)
@@ -1196,6 +1247,8 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
         if self.config.get("setup_done", False):
             self.root_stack.set_visible_child_name("main")
+            if self.config["mode"] == "wifi":
+                GLib.idle_add(self._start_receiver)
         else:
             self.root_stack.set_visible_child_name("setup")
 
@@ -1249,7 +1302,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
             self.config["mode"] = new_mode
             save_config(self.config)
         self.status_row.set_subtitle(self._ready_subtitle())
-        if was_running or (new_mode == "usb" and find_serial_port()):
+        if was_running or new_mode == "wifi" or (new_mode == "usb" and find_serial_port()):
             self._start_receiver()
 
     def _finish_first_run(self, mode: str) -> None:
@@ -1261,7 +1314,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.mode_row.set_selected(1 if mode == "usb" else 0)
         self.status_row.set_subtitle(self._ready_subtitle())
         self.root_stack.set_visible_child_name("main")
-        if mode == "usb" and find_serial_port():
+        if mode == "wifi" or (mode == "usb" and find_serial_port()):
             self._start_receiver()
 
     def _on_first_run_usb(self, _btn: Gtk.Button) -> None:
@@ -1376,7 +1429,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 reader = SerialPacketReader(dev)
             else:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
                 sock.bind((UDP_IP, self.port))
                 sock.settimeout(0.15)
                 drain_udp_socket(sock)
@@ -1535,7 +1588,7 @@ class AirMouseWindow(Adw.ApplicationWindow):
         else:
             try:
                 self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+                self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
                 self.sock.bind((UDP_IP, self.port))
                 self.sock.settimeout(0.2)
                 drain_udp_socket(self.sock)
@@ -1613,8 +1666,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 dx, dy, left, right = pkt
                 source_label = self.serial_reader.port
             elif self.sock is not None:
+                with self.lock:
+                    allowed = self.config.get("allowed_ip", "")
                 try:
-                    data, addr = self.sock.recvfrom(1024)
+                    burst = recv_udp_burst(self.sock, allowed, prev_left, prev_right)
                 except socket.timeout:
                     filter_x.reset()
                     filter_y.reset()
@@ -1623,15 +1678,9 @@ class AirMouseWindow(Adw.ApplicationWindow):
                     continue
                 except OSError:
                     break
-                with self.lock:
-                    allowed = self.config.get("allowed_ip", "")
-                if allowed and addr[0] != allowed:
+                if burst is None:
                     continue
-                try:
-                    dx, dy, left, right = map(int, data.decode().strip().split(","))
-                except ValueError:
-                    continue
-                source_label = addr[0]
+                dx, dy, left, right, source_label = burst
             else:
                 break
 

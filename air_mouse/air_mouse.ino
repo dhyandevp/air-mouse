@@ -17,6 +17,11 @@ struct WifiConfig {
 
 WifiConfig wifiCfg;
 bool wifiAnnounced = false;
+int udpDxAccum = 0;
+int udpDyAccum = 0;
+int udpPrevLeft = 0;
+int udpPrevRight = 0;
+unsigned long lastUdpSendMs = 0;
 
 // --- Hardware & Tuning ---
 
@@ -228,9 +233,10 @@ void connectWifi() {
   wifiAnnounced = false;
   WiFi.disconnect(true);
   WiFi.mode(WIFI_STA);
-  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Eliminate Wi-Fi modem-sleep packet latency
   WiFi.config(localIP, gateway, subnet, dns);
   WiFi.begin(wifiCfg.ssid, wifiCfg.pass);
+  WiFi.setSleepMode(WIFI_NONE_SLEEP); // Assert after WiFi.begin so SDK never enables modem sleep
+  WiFi.setOutputPower(20.5);
   // Non-blocking: Wi-Fi connects in background while USB Serial streams immediately!
 }
 
@@ -330,20 +336,36 @@ void loop() {
   char packet[32];
   snprintf(packet, sizeof(packet), "%d,%d,%d,%d", dx, dy, leftBtn, rightBtn);
 
-  // Dual-mode output: stream every frame (~125 Hz) over both USB Serial and Wi-Fi UDP
-  // so calibration resting stats and One Euro Filter see identical timing in both modes.
+  // Dual-mode output: stream 125 Hz over USB Serial, and 62.5 Hz (16ms) coalesced frames
+  // over Wi-Fi UDP (plus instant flush on button edges) to avoid AP/LWIP TX queue lag.
   Serial.println(packet);
   if (WiFi.status() == WL_CONNECTED) {
     if (!wifiAnnounced) {
       wifiAnnounced = true;
+      WiFi.setSleepMode(WIFI_NONE_SLEEP);
       Serial.print("WIFI_CONNECTED_IP:");
       Serial.println(WiFi.localIP());
     }
-    udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
-    udp.write(packet);
-    udp.endPacket();
+    udpDxAccum += dx;
+    udpDyAccum += dy;
+    unsigned long nowMs = millis();
+    bool btnEdge = (leftBtn != udpPrevLeft || rightBtn != udpPrevRight);
+    if (btnEdge || (nowMs - lastUdpSendMs) >= 16) {
+      char udpPacket[32];
+      snprintf(udpPacket, sizeof(udpPacket), "%d,%d,%d,%d", udpDxAccum, udpDyAccum, leftBtn, rightBtn);
+      udp.beginPacket(wifiCfg.pcIp, wifiCfg.udpPort);
+      udp.write(udpPacket);
+      udp.endPacket();
+      udpDxAccum = 0;
+      udpDyAccum = 0;
+      udpPrevLeft = leftBtn;
+      udpPrevRight = rightBtn;
+      lastUdpSendMs = nowMs;
+    }
   } else {
     wifiAnnounced = false;
+    udpDxAccum = 0;
+    udpDyAccum = 0;
   }
 
   delay(8); // ~125 Hz update rate for lower click & cursor latency
