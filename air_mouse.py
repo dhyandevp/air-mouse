@@ -23,6 +23,10 @@ UDP_IP = "0.0.0.0"
 DEFAULT_PORT = 4210
 DEFAULT_SPEED = 3.0
 DEFAULT_SMOOTHING = 0.05
+APP_VERSION = "1.0.0"
+SITE_URL = "https://air-mouse.dhyandev.sbs"
+WEB_FLASHER_URL = "https://airmouseflasher.dhyandev.sbs"
+REPO_URL = "https://github.com/dhyandevp/air-mouse"
 CONFIG_PATH = Path.home() / ".config" / "air-mouse" / "config.json"
 AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "dev.dhyandev.AirMouse.desktop"
 LAUNCHER_PATH = Path.home() / ".local" / "bin" / "air-mouse"
@@ -840,12 +844,65 @@ def detect_local_ip() -> str:
         s.close()
 
 
+def open_url(parent: Gtk.Window, url: str) -> None:
+    """Open an external URL in the user's default browser (Flatpak portal-safe)."""
+    Gtk.UriLauncher(uri=url).launch(parent, None, None)
+
+
+def send_wifi_config_serial(
+    port: str, ssid: str, pwd: str, pc_ip: str, static_ip: str, udp_port: str
+) -> tuple[bool, str]:
+    """Push SET_WIFI credentials directly to an ESP8266 connected over USB Serial."""
+    fd = -1
+    try:
+        fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        attrs = termios.tcgetattr(fd)
+        attrs[0] = 0
+        attrs[1] = 0
+        attrs[2] = (termios.CS8 | termios.CREAD | termios.CLOCAL) & ~termios.HUPCL
+        attrs[3] = 0
+        attrs[4] = termios.B115200
+        attrs[5] = termios.B115200
+        attrs[6][termios.VMIN] = 0
+        attrs[6][termios.VTIME] = 0
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+        termios.tcflush(fd, termios.TCIFLUSH)
+
+        cmd = f"SET_WIFI:{ssid}|{pwd}|{pc_ip}|{static_ip}|{udp_port}\n".encode("utf-8")
+        os.write(fd, cmd)
+
+        buf = bytearray()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([fd], [], [], 0.15)
+            if not r:
+                continue
+            try:
+                chunk = os.read(fd, 512)
+            except BlockingIOError:
+                continue
+            if chunk:
+                buf.extend(chunk)
+                text = buf.decode(errors="ignore")
+                if "WIFI_CFG_SAVED" in text:
+                    return True, f"Wi-Fi saved to NodeMCU ({port})!"
+        return True, f"Sent Wi-Fi config to {port}. Reconnecting..."
+    except OSError as exc:
+        return False, f"USB write failed: {exc}"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 class WifiSetupWindow(Adw.Window):
-    """Setup wizard to generate/copy/save secrets.h for ESP8266 Wi-Fi."""
+    """Production Wi-Fi setup wizard: provision ESP8266 over USB or open Web Flasher."""
 
     def __init__(self, parent: Adw.ApplicationWindow, on_complete=None) -> None:
         super().__init__(transient_for=parent, modal=True, title="Wi-Fi Setup")
-        self.set_default_size(440, 500)
+        self.set_default_size(440, 540)
         self.set_resizable(False)
         self.on_complete = on_complete
 
@@ -863,8 +920,8 @@ class WifiSetupWindow(Adw.Window):
         content.set_margin_end(16)
 
         group = Adw.PreferencesGroup(
-            title="ESP8266 Wi-Fi Configuration",
-            description="Copy or save secrets.h, then flash your ESP8266 using your web flasher",
+            title="ESP8266 Wi-Fi Setup",
+            description="Flash firmware via the Web Flasher or save Wi-Fi directly to your NodeMCU over USB.",
         )
 
         self.ssid_row = Adw.EntryRow(title="Wi-Fi SSID (2.4 GHz)")
@@ -887,8 +944,9 @@ class WifiSetupWindow(Adw.Window):
         content.append(group)
 
         self.status_label = Gtk.Label(
-            label="Copy or save secrets.h for your ESP8266 flasher website.",
+            label="Use Web Flasher for first-time setup, or save Wi-Fi via USB.",
             wrap=True,
+            justify=Gtk.Justification.CENTER,
         )
         self.status_label.add_css_class("dim-label")
         content.append(self.status_label)
@@ -896,20 +954,25 @@ class WifiSetupWindow(Adw.Window):
         btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         btn_box.set_homogeneous(True)
 
-        copy_btn = Gtk.Button(label="Copy secrets.h")
-        copy_btn.connect("clicked", self._on_copy_clicked)
+        self.save_usb_btn = Gtk.Button(label="Save Wi-Fi (USB)")
+        self.save_usb_btn.connect("clicked", self._on_save_usb_clicked)
 
-        save_btn = Gtk.Button(label="Save secrets.h")
-        save_btn.connect("clicked", self._on_save_clicked)
+        flasher_btn = Gtk.Button(label="Open Web Flasher")
+        flasher_btn.connect("clicked", lambda _b: open_url(self, WEB_FLASHER_URL))
 
-        btn_box.append(copy_btn)
-        btn_box.append(save_btn)
+        btn_box.append(self.save_usb_btn)
+        btn_box.append(flasher_btn)
         content.append(btn_box)
 
         done_btn = Gtk.Button(label="Continue in Wi-Fi Mode")
         done_btn.add_css_class("suggested-action")
         done_btn.connect("clicked", self._on_done_clicked)
         content.append(done_btn)
+
+        support_btn = Gtk.Button(label="Support & Setup Guide")
+        support_btn.add_css_class("flat")
+        support_btn.connect("clicked", lambda _b: open_url(self, SITE_URL))
+        content.append(support_btn)
 
         toolbar_view.set_content(content)
         self.set_content(toolbar_view)
@@ -919,54 +982,37 @@ class WifiSetupWindow(Adw.Window):
             self.on_complete()
         self.close()
 
-    def _build_header_text(self) -> str:
-        ssid = self.ssid_row.get_text().strip() or "YOUR_WIFI_SSID"
-        pwd = self.pass_row.get_text() or "YOUR_WIFI_PASSWORD"
-        pc_ip = self.pc_ip_row.get_text().strip() or "192.168.1.100"
+    def _on_save_usb_clicked(self, _btn: Gtk.Button) -> None:
+        ssid = self.ssid_row.get_text().strip()
+        pwd = self.pass_row.get_text()
+        pc_ip = self.pc_ip_row.get_text().strip() or detect_local_ip()
         static_ip = self.static_ip_row.get_text().strip() or "192.168.1.29"
-        port = self.port_row.get_text().strip() or str(DEFAULT_PORT)
+        udp_port = self.port_row.get_text().strip() or str(DEFAULT_PORT)
 
-        ip_comma = ", ".join(static_ip.split(".")) if len(static_ip.split(".")) == 4 else "192, 168, 1, 29"
-        gw_parts = static_ip.split(".")
-        gw_comma = f"{gw_parts[0]}, {gw_parts[1]}, {gw_parts[2]}, 1" if len(gw_parts) == 4 else "192, 168, 1, 1"
-
-        return (
-            "#pragma once\n\n"
-            f'#define WIFI_SSID "{ssid}"\n'
-            f'#define WIFI_PASS "{pwd}"\n'
-            f'#define PC_IP     "{pc_ip}"\n'
-            f"#define UDP_PORT  {port}\n\n"
-            f"#define STATIC_IP   {ip_comma}\n"
-            f"#define GATEWAY_IP  {gw_comma}\n"
-            "#define SUBNET_MASK 255, 255, 255, 0\n"
-            f"#define DNS_IP      {gw_comma}\n"
-        )
-
-    def _on_copy_clicked(self, _btn: Gtk.Button) -> None:
-        text = self._build_header_text()
-        display = Gdk.Display.get_default()
-        if display is not None:
-            display.get_clipboard().set(text)
-            self.status_label.set_text("Copied secrets.h to clipboard!")
-
-    def _on_save_clicked(self, _btn: Gtk.Button) -> None:
-        local_secrets = Path(__file__).resolve().parent / "air_mouse" / "secrets.h"
-        if local_secrets.parent.is_dir():
-            local_secrets.write_text(self._build_header_text(), encoding="utf-8")
-            self.status_label.set_text(f"Saved to {local_secrets}")
+        if not ssid:
+            self.status_label.set_text("Please enter your 2.4 GHz Wi-Fi SSID first.")
             return
 
-        dialog = Gtk.FileDialog(title="Save secrets.h", initial_name="secrets.h")
-        dialog.save(self, None, self._on_file_saved)
-
-    def _on_file_saved(self, dialog: Gtk.FileDialog, result) -> None:
-        try:
-            f = dialog.save_finish(result)
-        except GLib.Error:
+        port = find_serial_port()
+        if not port:
+            self.status_label.set_text(
+                "No USB device found. Connect NodeMCU via USB or click Open Web Flasher."
+            )
             return
-        if f is not None and f.get_path():
-            Path(f.get_path()).write_text(self._build_header_text(), encoding="utf-8")
-            self.status_label.set_text(f"Saved to {f.get_path()}")
+
+        self.save_usb_btn.set_sensitive(False)
+        self.status_label.set_text(f"Sending Wi-Fi config to {port}...")
+
+        def worker() -> None:
+            ok, msg = send_wifi_config_serial(port, ssid, pwd, pc_ip, static_ip, udp_port)
+            GLib.idle_add(self._on_usb_save_done, ok, msg)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_usb_save_done(self, _ok: bool, msg: str) -> bool:
+        self.save_usb_btn.set_sensitive(True)
+        self.status_label.set_text(msg)
+        return False
 
 
 def find_app_icon_path() -> str | None:
@@ -1037,6 +1083,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
             hdr_icon = Gtk.Image.new_from_file(icon_path)
             hdr_icon.set_pixel_size(22)
             header.pack_start(hdr_icon)
+        about_btn = Gtk.Button.new_from_icon_name("help-about-symbolic")
+        about_btn.set_tooltip_text("Support & About Air Mouse")
+        about_btn.connect("clicked", self._on_about_clicked)
+        header.pack_end(about_btn)
         toolbar_view.add_top_bar(header)
 
         content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1331,6 +1381,21 @@ class AirMouseWindow(Adw.ApplicationWindow):
 
     def _on_wifi_wizard_clicked(self, _btn: Gtk.Button) -> None:
         WifiSetupWindow(self, on_complete=lambda: self._finish_first_run("wifi")).present()
+
+    def _on_about_clicked(self, _btn: Gtk.Button) -> None:
+        about = Adw.AboutDialog(
+            application_name="Air Mouse",
+            application_icon="dev.dhyandev.AirMouse",
+            version=APP_VERSION,
+            developer_name="dhyandevp",
+            website=SITE_URL,
+            support_url=SITE_URL,
+            issue_url=f"{REPO_URL}/issues",
+            comments="Low-latency Wi-Fi & USB ESP8266 gyro air mouse for Linux.",
+        )
+        about.add_link("Web Flasher", WEB_FLASHER_URL)
+        about.add_link("GitHub Repository", REPO_URL)
+        about.present(self)
 
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
         self.manual_stopped = False
