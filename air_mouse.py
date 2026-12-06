@@ -17,12 +17,12 @@ import cairo
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 UDP_IP = "0.0.0.0"
 DEFAULT_PORT = 4210
-DEFAULT_SPEED = 3.0
-DEFAULT_SMOOTHING = 0.05
+DEFAULT_SPEED = 1.5
+DEFAULT_SMOOTHING = 0.55
 CONFIG_PATH = Path.home() / ".config" / "air-mouse" / "config.json"
 AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "dev.dhyandev.AirMouse.desktop"
 LAUNCHER_PATH = Path.home() / ".local" / "bin" / "air-mouse"
@@ -315,7 +315,7 @@ def compute_resting_stats(samples: list[tuple[int, int]]) -> tuple[float, float,
     mdy = sum(abs(y - oy) for y in ys) / len(ys)
     sx = math.sqrt(sum((x - ox) ** 2 for x in xs) / len(xs))
     sy = math.sqrt(sum((y - oy) ** 2 for y in ys) / len(ys))
-    deadzone = max(0.8, min(2.5, round(max(mdx + sx, mdy + sy), 2)))
+    deadzone = max(1.0, min(3.0, round(max(mdx + sx, mdy + sy), 2)))
     return round(ox, 3), round(oy, 3), deadzone
 
 
@@ -712,6 +712,136 @@ class BalloonCalibrationWindow(Adw.Window):
         cr.show_text(self.hint_text)
 
 
+def detect_local_ip() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except OSError:
+        return "192.168.1.100"
+    finally:
+        s.close()
+
+
+class WifiSetupWindow(Adw.Window):
+    """Setup wizard to generate/copy/save air_mouse/secrets.h for ESP8266 Wi-Fi."""
+
+    def __init__(self, parent: Adw.ApplicationWindow) -> None:
+        super().__init__(transient_for=parent, modal=True, title="Wi-Fi Setup Wizard")
+        self.set_default_size(440, 490)
+        self.set_resizable(False)
+
+        pc_ip = detect_local_ip()
+        parts = pc_ip.split(".")
+        prefix = ".".join(parts[:3]) if len(parts) == 4 else "192.168.1"
+
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(Adw.HeaderBar())
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        content.set_margin_top(14)
+        content.set_margin_bottom(14)
+        content.set_margin_start(16)
+        content.set_margin_end(16)
+
+        group = Adw.PreferencesGroup(
+            title="ESP8266 Wi-Fi Configuration",
+            description="Enter your 2.4 GHz Wi-Fi details to generate secrets.h",
+        )
+
+        self.ssid_row = Adw.EntryRow(title="Wi-Fi SSID (2.4 GHz)")
+        self.pass_row = Adw.PasswordEntryRow(title="Wi-Fi Password")
+        self.pc_ip_row = Adw.EntryRow(title="PC IP Address (Detected)")
+        self.pc_ip_row.set_text(pc_ip)
+        self.static_ip_row = Adw.EntryRow(title="ESP8266 Static IP")
+        self.static_ip_row.set_text(f"{prefix}.29")
+        self.port_row = Adw.EntryRow(title="UDP Port")
+        self.port_row.set_text(str(DEFAULT_PORT))
+
+        for row in (
+            self.ssid_row,
+            self.pass_row,
+            self.pc_ip_row,
+            self.static_ip_row,
+            self.port_row,
+        ):
+            group.add(row)
+        content.append(group)
+
+        self.status_label = Gtk.Label(
+            label="Copy or save as air_mouse/secrets.h, then flash your ESP8266.",
+            wrap=True,
+        )
+        self.status_label.add_css_class("dim-label")
+        content.append(self.status_label)
+
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        btn_box.set_homogeneous(True)
+
+        copy_btn = Gtk.Button(label="Copy secrets.h")
+        copy_btn.add_css_class("suggested-action")
+        copy_btn.connect("clicked", self._on_copy_clicked)
+
+        save_btn = Gtk.Button(label="Save secrets.h")
+        save_btn.connect("clicked", self._on_save_clicked)
+
+        btn_box.append(copy_btn)
+        btn_box.append(save_btn)
+        content.append(btn_box)
+
+        toolbar_view.set_content(content)
+        self.set_content(toolbar_view)
+
+    def _build_header_text(self) -> str:
+        ssid = self.ssid_row.get_text().strip() or "YOUR_WIFI_SSID"
+        pwd = self.pass_row.get_text() or "YOUR_WIFI_PASSWORD"
+        pc_ip = self.pc_ip_row.get_text().strip() or "192.168.1.100"
+        static_ip = self.static_ip_row.get_text().strip() or "192.168.1.29"
+        port = self.port_row.get_text().strip() or str(DEFAULT_PORT)
+
+        ip_comma = ", ".join(static_ip.split(".")) if len(static_ip.split(".")) == 4 else "192, 168, 1, 29"
+        gw_parts = static_ip.split(".")
+        gw_comma = f"{gw_parts[0]}, {gw_parts[1]}, {gw_parts[2]}, 1" if len(gw_parts) == 4 else "192, 168, 1, 1"
+
+        return (
+            "#pragma once\n\n"
+            f'#define WIFI_SSID "{ssid}"\n'
+            f'#define WIFI_PASS "{pwd}"\n'
+            f'#define PC_IP     "{pc_ip}"\n'
+            f"#define UDP_PORT  {port}\n\n"
+            f"#define STATIC_IP   {ip_comma}\n"
+            f"#define GATEWAY_IP  {gw_comma}\n"
+            "#define SUBNET_MASK 255, 255, 255, 0\n"
+            f"#define DNS_IP      {gw_comma}\n"
+        )
+
+    def _on_copy_clicked(self, _btn: Gtk.Button) -> None:
+        text = self._build_header_text()
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(text)
+            self.status_label.set_text("Copied secrets.h to clipboard!")
+
+    def _on_save_clicked(self, _btn: Gtk.Button) -> None:
+        local_secrets = Path(__file__).resolve().parent / "air_mouse" / "secrets.h"
+        if local_secrets.parent.is_dir():
+            local_secrets.write_text(self._build_header_text(), encoding="utf-8")
+            self.status_label.set_text(f"Saved to {local_secrets}")
+            return
+
+        dialog = Gtk.FileDialog(title="Save secrets.h", initial_name="secrets.h")
+        dialog.save(self, None, self._on_file_saved)
+
+    def _on_file_saved(self, dialog: Gtk.FileDialog, result) -> None:
+        try:
+            f = dialog.save_finish(result)
+        except GLib.Error:
+            return
+        if f is not None and f.get_path():
+            Path(f.get_path()).write_text(self._build_header_text(), encoding="utf-8")
+            self.status_label.set_text(f"Saved to {f.get_path()}")
+
+
 class AirMouseWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application, port: int) -> None:
         super().__init__(application=app, title="Air Mouse")
@@ -778,6 +908,11 @@ class AirMouseWindow(Adw.ApplicationWindow):
         ctrl_box.append(self.start_button)
         ctrl_box.append(self.stop_button)
         receiver_group.add(ctrl_box)
+
+        wizard_btn = Gtk.Button(label="Wi-Fi Setup Wizard")
+        wizard_btn.set_margin_top(8)
+        wizard_btn.connect("clicked", self._on_wifi_wizard_clicked)
+        receiver_group.add(wizard_btn)
         content.append(receiver_group)
 
         # Speed & Smoothing group
@@ -917,6 +1052,9 @@ class AirMouseWindow(Adw.ApplicationWindow):
         self.status_row.set_subtitle(self._ready_subtitle())
         if was_running:
             self._start_receiver()
+
+    def _on_wifi_wizard_clicked(self, _btn: Gtk.Button) -> None:
+        WifiSetupWindow(self).present()
 
     def _on_start_clicked(self, _btn: Gtk.Button) -> None:
         self._start_receiver()
@@ -1269,10 +1407,10 @@ class AirMouseWindow(Adw.ApplicationWindow):
                 adj_y = 0.0
 
             if smoothing > 0.01:
-                # Map smoothing 0.0..0.8 -> min_cutoff 4.0..0.5 Hz, beta 0.08..0.01
+                # Map smoothing 0.0..0.8 -> min_cutoff 3.0..0.25 Hz, beta 0.06..0.004
                 ratio = min(1.0, smoothing / 0.8)
-                min_cutoff = 4.0 - 3.5 * ratio
-                beta = 0.08 - 0.07 * ratio
+                min_cutoff = 3.0 - 2.75 * ratio
+                beta = 0.06 - 0.056 * ratio
                 smooth_x = filter_x.filter(adj_x, now, min_cutoff, beta)
                 smooth_y = filter_y.filter(adj_y, now, min_cutoff, beta)
             else:

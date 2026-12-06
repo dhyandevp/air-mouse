@@ -8,8 +8,8 @@
 const int MPU_ADDR  = 0x68;
 const int BTN_FLASH = D3; // GPIO 0 (onboard FLASH button, active LOW)
 
-const float SENSITIVITY = 0.35; // Increase for faster cursor
-const float DEADZONE    = 1.5;  // Ignores tiny hand tremors (deg/s)
+const float SENSITIVITY = 0.28; // Lower speed for steadier control
+const float DEADZONE    = 2.0;  // Stronger deadzone to suppress hand tremors (deg/s)
 
 const unsigned long PRESS_DEBOUNCE_MS   = 8;   // Fast press response
 const unsigned long RELEASE_DEBOUNCE_MS = 20;  // Prevents accidental drop during drag/hold
@@ -193,11 +193,11 @@ void setup() {
   Wire.write(0);    // Wake up MPU-6050
   Wire.endTransmission(true);
 
-  // Enable hardware Digital Low-Pass Filter (DLPF_CFG = 4 -> 20Hz bandwidth)
-  // Strips high-frequency vibration & hand tremor right on the sensor
+  // Enable hardware Digital Low-Pass Filter (DLPF_CFG = 5 -> 10Hz bandwidth)
+  // Strongly attenuates 8-12 Hz hand tremor right on the sensor
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x1A); // CONFIG register
-  Wire.write(0x04);
+  Wire.write(0x05);
   Wire.endTransmission(true);
 
   delay(300); // Let DLPF settle before sampling resting bias
