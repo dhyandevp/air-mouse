@@ -11,8 +11,8 @@
       or USB-tethered mouse on Linux Wayland and X11 using /dev/uinput.
     </p>
     <p>
-      Features include dual-mode Wi-Fi UDP and USB Serial reception, a native Rust One Euro
-      Filter tracking backend, guided movement &amp; drift calibration, and customizable speed.
+      Features include dual-mode Wi-Fi UDP and USB Serial reception, One Euro Filter
+      tremor stabilization, interactive Balloon Pop Calibration, and customizable speed.
     </p>
   </description>
   <launchable type="desktop-id">dev.dhyandev.AirMouse.desktop</launchable>

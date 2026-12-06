@@ -67,44 +67,64 @@ void writeMpuReg(uint8_t reg, uint8_t val) {
   Wire.endTransmission(true);
 }
 
-void readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
+bool readRawGyro(int16_t &gx, int16_t &gy, int16_t &gz) {
   Wire.beginTransmission(MPU_ADDR);
   Wire.write(0x43); // GYRO_XOUT_H register
-  Wire.endTransmission(false);
-  Wire.requestFrom(MPU_ADDR, 6, true);
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+  if (Wire.requestFrom((uint8_t)MPU_ADDR, (size_t)6, true) != 6 || Wire.available() < 6) {
+    return false;
+  }
 
   gx = (Wire.read() << 8) | Wire.read();
   gy = (Wire.read() << 8) | Wire.read();
   gz = (Wire.read() << 8) | Wire.read();
+  return true;
 }
 
 void calibrateGyro() {
-  const int samples = 220;
+  const int samples = 200;
+  gyroXOffset = 0;
+  gyroYOffset = 0;
+  gyroZOffset = 0;
+
   for (int attempt = 0; attempt < 3; attempt++) {
     long sumX = 0, sumY = 0, sumZ = 0;
+    int valid = 0;
     int16_t minX = 32767, maxX = -32768;
     int16_t minY = 32767, maxY = -32768;
     int16_t minZ = 32767, maxZ = -32768;
     for (int i = 0; i < samples; i++) {
       int16_t gx, gy, gz;
-      readRawGyro(gx, gy, gz);
-      sumX += gx;
-      sumY += gy;
-      sumZ += gz;
-      if (gx < minX) minX = gx;
-      if (gx > maxX) maxX = gx;
-      if (gy < minY) minY = gy;
-      if (gy > maxY) maxY = gy;
-      if (gz < minZ) minZ = gz;
-      if (gz > maxZ) maxZ = gz;
-      delay(3);
+      if (readRawGyro(gx, gy, gz)) {
+        sumX += gx;
+        sumY += gy;
+        sumZ += gz;
+        valid++;
+        if (gx < minX) minX = gx;
+        if (gx > maxX) maxX = gx;
+        if (gy < minY) minY = gy;
+        if (gy > maxY) maxY = gy;
+        if (gz < minZ) minZ = gz;
+        if (gz > maxZ) maxZ = gz;
+      }
+      delay(2);
     }
-    gyroXOffset = sumX / (float)samples;
-    gyroYOffset = sumY / (float)samples;
-    gyroZOffset = sumZ / (float)samples;
-    // Retry if sensor was clearly moving (> ~8 deg/s span) during boot
-    if ((maxX - minX) < 1050 && (maxY - minY) < 1050 && (maxZ - minZ) < 1050) {
-      break;
+    if (valid < samples / 2) {
+      continue;
+    }
+    float avgX = sumX / (float)valid;
+    float avgY = sumY / (float)valid;
+    float avgZ = sumZ / (float)valid;
+
+    // Accept only when truly stationary (< ~4.5 deg/s span) and within MPU-6050 zero-rate spec (+-20 deg/s)
+    if ((maxX - minX) < 600 && (maxY - minY) < 600 && (maxZ - minZ) < 600 &&
+        fabsf(avgX) < 2620.0f && fabsf(avgY) < 2620.0f && fabsf(avgZ) < 2620.0f) {
+      gyroXOffset = avgX;
+      gyroYOffset = avgY;
+      gyroZOffset = avgZ;
+      return;
     }
   }
 }
@@ -242,52 +262,60 @@ void connectWifi() {
     return;
   }
 
-  IPAddress localIP(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], wifiCfg.staticIp[3]);
-  IPAddress gateway(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
-  IPAddress subnet(SUBNET_MASK);
-  IPAddress dns(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
-
   wifiAnnounced = false;
   WiFi.disconnect(true);
   WiFi.mode(WIFI_STA);
-  WiFi.config(localIP, gateway, subnet, dns);
+  if (wifiCfg.staticIp[0] != 0) {
+    IPAddress localIP(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], wifiCfg.staticIp[3]);
+    IPAddress gateway(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
+    IPAddress subnet(SUBNET_MASK);
+    IPAddress dns(wifiCfg.staticIp[0], wifiCfg.staticIp[1], wifiCfg.staticIp[2], 1);
+    WiFi.config(localIP, gateway, subnet, dns);
+  }
   WiFi.begin(wifiCfg.ssid, wifiCfg.pass);
   WiFi.setSleepMode(WIFI_NONE_SLEEP); // Assert after WiFi.begin so SDK never enables modem sleep
   WiFi.setOutputPower(20.5);
   // Non-blocking: Wi-Fi connects in background while USB Serial streams immediately!
 }
 
-void checkSerialConfig() {
-  if (!Serial.available()) return;
-  String line = Serial.readStringUntil('\n');
-  line.trim();
-  if (!line.startsWith("SET_WIFI:")) return;
+void applySerialConfigLine(const char *line) {
+  if (strncmp(line, "SET_WIFI:", 9) != 0) return;
 
   // Format: SET_WIFI:ssid|pass|pc_ip|static_ip|port
-  String payload = line.substring(9);
-  int p1 = payload.indexOf('|');
-  int p2 = payload.indexOf('|', p1 + 1);
-  int p3 = payload.indexOf('|', p2 + 1);
-  int p4 = payload.indexOf('|', p3 + 1);
-  if (p1 < 0 || p2 < 0 || p3 < 0 || p4 < 0) return;
+  char buf[192];
+  strncpy(buf, line + 9, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
 
-  String sSsid = payload.substring(0, p1);
-  String sPass = payload.substring(p1 + 1, p2);
-  String sPcIp = payload.substring(p2 + 1, p3);
-  String sStatic = payload.substring(p3 + 1, p4);
-  int sPort = payload.substring(p4 + 1).toInt();
+  char *p1 = strchr(buf, '|');
+  char *p2 = p1 ? strchr(p1 + 1, '|') : nullptr;
+  char *p3 = p2 ? strchr(p2 + 1, '|') : nullptr;
+  char *p4 = p3 ? strchr(p3 + 1, '|') : nullptr;
+  if (!p1 || !p2 || !p3 || !p4) return;
+
+  *p1 = '\0';
+  *p2 = '\0';
+  *p3 = '\0';
+  *p4 = '\0';
+
+  const char *sSsid = buf;
+  const char *sPass = p1 + 1;
+  const char *sPcIp = p2 + 1;
+  const char *sStatic = p3 + 1;
+  int sPort = atoi(p4 + 1);
 
   wifiCfg.magic = WIFI_CFG_MAGIC;
-  strncpy(wifiCfg.ssid, sSsid.c_str(), sizeof(wifiCfg.ssid) - 1);
+  strncpy(wifiCfg.ssid, sSsid, sizeof(wifiCfg.ssid) - 1);
   wifiCfg.ssid[sizeof(wifiCfg.ssid) - 1] = '\0';
-  strncpy(wifiCfg.pass, sPass.c_str(), sizeof(wifiCfg.pass) - 1);
+  strncpy(wifiCfg.pass, sPass, sizeof(wifiCfg.pass) - 1);
   wifiCfg.pass[sizeof(wifiCfg.pass) - 1] = '\0';
-  strncpy(wifiCfg.pcIp, sPcIp.c_str(), sizeof(wifiCfg.pcIp) - 1);
+  strncpy(wifiCfg.pcIp, sPcIp, sizeof(wifiCfg.pcIp) - 1);
   wifiCfg.pcIp[sizeof(wifiCfg.pcIp) - 1] = '\0';
   wifiCfg.udpPort = (sPort > 0 && sPort <= 65535) ? (uint16_t)sPort : 4210;
 
   IPAddress parsedIp;
-  if (parsedIp.fromString(sStatic)) {
+  if (sStatic[0] == '\0') {
+    for (int i = 0; i < 4; i++) wifiCfg.staticIp[i] = 0;
+  } else if (parsedIp.fromString(sStatic)) {
     for (int i = 0; i < 4; i++) wifiCfg.staticIp[i] = parsedIp[i];
   }
 
@@ -297,9 +325,29 @@ void checkSerialConfig() {
   connectWifi();
 }
 
+void checkSerialConfig() {
+  static char rxBuf[192];
+  static size_t rxLen = 0;
+
+  while (Serial.available() > 0) {
+    char c = (char)Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n') {
+      rxBuf[rxLen] = '\0';
+      if (rxLen > 0) {
+        applySerialConfigLine(rxBuf);
+      }
+      rxLen = 0;
+    } else if (rxLen < sizeof(rxBuf) - 1) {
+      rxBuf[rxLen++] = c;
+    } else {
+      rxLen = 0;
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
-  Serial.setTimeout(50);
   pinMode(BTN_FLASH, INPUT_PULLUP);
 
   // Initialize MPU-6050 over 400 kHz Fast I2C
@@ -336,13 +384,12 @@ void loop() {
   }
   lastSampleUs = nowUs;
 
-  int16_t rawX, rawY, rawZ;
-  readRawGyro(rawX, rawY, rawZ);
+  int16_t rawX = 0, rawY = 0, rawZ = 0;
+  bool gyroOk = readRawGyro(rawX, rawY, rawZ);
 
-  // Convert all 3 gyro axes to centi-deg/s (0.01 deg/s) with zero integer truncation
-  long gxCdps = lroundf(((rawX - gyroXOffset) / 131.0f) * 100.0f);
-  long gyCdps = lroundf(((rawY - gyroYOffset) / 131.0f) * 100.0f);
-  long gzCdps = lroundf(((rawZ - gyroZOffset) / 131.0f) * 100.0f);
+  long gxCdps = gyroOk ? lroundf(((rawX - gyroXOffset) / 131.0f) * 100.0f) : 0;
+  long gyCdps = gyroOk ? lroundf(((rawY - gyroYOffset) / 131.0f) * 100.0f) : 0;
+  long gzCdps = gyroOk ? lroundf(((rawZ - gyroZOffset) / 131.0f) * 100.0f) : 0;
 
   int leftBtn = 0, rightBtn = 0;
   updateButton(leftBtn, rightBtn);

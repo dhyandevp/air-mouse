@@ -9,19 +9,15 @@ OUT_BUNDLE="${ROOT_DIR}/dev.dhyandev.AirMouse.flatpak"
 
 trap 'rm -rf "${BUILD_DIR}"' EXIT
 
-cargo build --release --manifest-path "${ROOT_DIR}/tracking_core/Cargo.toml"
-
 flatpak build-init --arch=x86_64 "${APP_DIR}" dev.dhyandev.AirMouse org.freedesktop.Sdk org.freedesktop.Platform 26.08
 
 mkdir -p "${APP_DIR}/files/bin" \
-         "${APP_DIR}/files/lib" \
          "${APP_DIR}/files/share/applications" \
          "${APP_DIR}/files/share/metainfo" \
          "${APP_DIR}/files/share/icons/hicolor/128x128/apps" \
          "${APP_DIR}/files/share/icons/hicolor/256x256/apps" \
          "${APP_DIR}/files/share/icons/hicolor/512x512/apps"
 
-install -Dm755 "${ROOT_DIR}/tracking_core/target/release/libair_mouse_core.so" "${APP_DIR}/files/lib/libair_mouse_core.so"
 install -Dm755 "${ROOT_DIR}/air_mouse.py" "${APP_DIR}/files/bin/air_mouse.py"
 cat > "${APP_DIR}/files/bin/air-mouse" <<'EOF'
 #!/bin/sh

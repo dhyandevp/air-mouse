@@ -15,7 +15,6 @@ modules:
   - name: air-mouse
     buildsystem: simple
     build-commands:
-      - install -Dm755 tracking_core/target/release/libair_mouse_core.so /app/lib/libair_mouse_core.so
       - install -Dm755 air_mouse.py /app/bin/air_mouse.py
       - printf '#!/bin/sh\nexec python3 /app/bin/air_mouse.py "$@"\n' > air-mouse-bin
       - install -Dm755 air-mouse-bin /app/bin/air-mouse
