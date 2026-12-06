@@ -21,8 +21,8 @@ from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
 
 UDP_IP = "0.0.0.0"
 DEFAULT_PORT = 4210
-DEFAULT_SPEED = 1.5
-DEFAULT_SMOOTHING = 0.55
+DEFAULT_SPEED = 3.0
+DEFAULT_SMOOTHING = 0.05
 CONFIG_PATH = Path.home() / ".config" / "air-mouse" / "config.json"
 AUTOSTART_PATH = Path.home() / ".config" / "autostart" / "dev.dhyandev.AirMouse.desktop"
 LAUNCHER_PATH = Path.home() / ".local" / "bin" / "air-mouse"
